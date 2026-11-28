@@ -25,7 +25,8 @@ index.js      createViewer factory + barrel re-exports of all of the above
 import { createViewer } from '@full-self-browsing/phantom-stream/renderer';
 
 const viewer = createViewer({ container, transport, logger });
-// -> { detach, destroy, registerOverlay, on, resolveNode, highlightNode, clearHighlight, requestSubtree }
+// -> { detach, destroy, clearHighlight, getViewportMapping, highlightNode, on,
+//      registerOverlay, requestSubtree, resolveNode, handleSnapshot }
 ```
 
 Calling the factory auto-attaches a live mirror: the viewer root (stamped
@@ -105,12 +106,23 @@ streaming.
   safe after `detach()`.
 - `registerOverlay(kind, renderFn)` — register a custom overlay kind (the
   host-facing extension seam, below).
+- `getViewportMapping()` — return cloned `scale`, `viewport`, and
+  `container` geometry so host-owned input overlays can map host points to
+  capture-page coordinates. It never exposes mirrored content.
 - `on(eventName, handler)` — subscribe to host-facing events. Supports
-  `state` and `health`, immediately calls the handler with the current
-  snapshot of that event, and returns an unsubscribe function. Unknown event
-  names throw `Error('viewer-event-unsupported')` at subscription time.
+  `state`, `health`, and `loaded`, and returns an unsubscribe function.
+  `state` and `health` immediately call the handler with the current value
+  of that event; `loaded` never replays loads that happened before the
+  subscription. Unknown event names, or a handler that is not a function,
+  throw `Error('viewer-event-unsupported')` at subscription time.
   The viewer emits events only; visible badges, banners, logs, and status
   UI belong to the host application.
+- `handleSnapshot(payload)` — the host-driven snapshot entry point. It
+  accepts a bare `SnapshotPayload` or a `{ type, payload }` envelope and
+  behaves exactly like the `STREAM.SNAPSHOT` dispatch target: the new
+  identity is adopted synchronously, and the mirror document loads later
+  (subscribe to `loaded` to learn when it is ready). Viewers created with
+  the `mount` alias need no transport and render through this call.
 - `resolveNode(nid)` — resolve a PhantomStream nid through the viewer's
   internal identity index. Returns a fresh geometry/identity object
   (`nid`, `exists`, `rect`, `streamSessionId`, `snapshotId`) or `null` for
@@ -266,6 +278,31 @@ Health snapshots are privacy-bounded telemetry. They include:
 
 Health snapshots never include mirrored `html`, text node contents, raw
 payload objects, page `url`, page `title`, or DOM nodes.
+
+### `loaded`
+
+```js
+const offLoaded = viewer.on('loaded', (event) => {
+  // event is exactly { streamSessionId, snapshotId }: the identity of the
+  // snapshot whose mirror document just finished loading.
+});
+```
+
+`loaded` fires after each snapshot's mirror document finishes loading, once
+per loaded document, after the viewer has started streaming that document
+(the mirror is already un-hidden when handlers run). The bare `about:blank`
+load before any snapshot never fires it. The payload is the viewer's active
+identity at load time, `{ streamSessionId, snapshotId }`, and each handler
+receives its own copy. It does **not** replay: a handler subscribed after a
+load never hears about that load. Handler errors are contained to the
+logger, and `destroy()` drops every subscription.
+
+It exists for hosts that sequence work against the new document. A snapshot
+adopts its identity synchronously, but its document loads later, and
+mutations that arrive before the load are dropped (see Known remaining
+behaviors). A host that drives snapshots itself waits for `loaded` before
+sending that snapshot's mutations; the playback player does exactly this
+on every seek.
 
 ## Overlay channel contract (VIEW-04)
 
@@ -439,7 +476,9 @@ The Phase 3 security pipeline is always on and documented in
   between the srcdoc write and the load event are dropped (the reference
   gates on streaming state). The miss accounting + `CONTROL.START` resync
   self-heals any resulting drift; do not write tests that assume zero loss
-  before the first load.
+  before the first load. Hosts that drive snapshots themselves (through
+  `handleSnapshot` or a private transport) wait for the `loaded` event
+  before sending that snapshot's mutations, so nothing is lost.
 
 ## Environment
 
@@ -459,7 +498,10 @@ The Phase 3 security pipeline is always on and documented in
   `cd.open(); cd.write(iframe.srcdoc); cd.close();` — after which diff
   applies hit the written document because the viewer reads
   `contentDocument` fresh per message (see
-  `tests/renderer-loopback.test.js`). Real browsers parse srcdoc natively;
+  `tests/renderer-loopback.test.js`). `cd.close()` already makes jsdom fire
+  one asynchronous load on the iframe. Dispatching another load by hand
+  makes the viewer re-pair its identity index against a mirror that may
+  already be mutated, so new tests rely on the close-fired load alone. Real browsers parse srcdoc natively;
   visual parity and real-browser srcdoc rendering are verified manually via
   the loopback demo.
 - Running the test suite requires Node >= 20.19 (jsdom 29 engines floor);

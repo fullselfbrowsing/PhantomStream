@@ -236,8 +236,27 @@ export function gateAssetUrl(url, ctx) {
  * @property {(kind: string, renderFn: (payload: *, anchorRect: ?Object, layer: Element) => void) => void} registerOverlay
  *   Register a custom overlay kind (delegates to the overlays registry --
  *   the host-facing extension seam from D-10).
- * @property {(eventName: 'state'|'health', handler: (event: Object) => void) => (() => void)} on
- *   Subscribe to host-facing lifecycle and health events. Returns unsubscribe.
+ * @property {(eventName: 'state'|'health'|'loaded', handler: (event: Object) => void) => (() => void)} on
+ *   Subscribe to host-facing lifecycle, health, and loaded events. Returns
+ *   unsubscribe. 'state' and 'health' call the handler immediately with the
+ *   current value; 'loaded' never replays loads that happened before the
+ *   subscription (see ViewerLoadedEvent).
+ * @property {(payload: Object) => void} handleSnapshot
+ *   Host-driven snapshot entry point. Accepts a bare SnapshotPayload or a
+ *   { type, payload } envelope and behaves exactly like the STREAM.SNAPSHOT
+ *   dispatch target (identity adopted synchronously, mirror document loaded
+ *   later; subscribe to 'loaded' to learn when it is ready).
+ */
+
+/**
+ * Payload of the viewer 'loaded' event: the stream identity active when a
+ * snapshot's mirror document finished loading. Fired after the viewer has
+ * flipped to streaming, once per loaded snapshot document, never for the
+ * bare about:blank load, and never replayed to late subscribers.
+ *
+ * @typedef {Object} ViewerLoadedEvent
+ * @property {string} streamSessionId
+ * @property {number} snapshotId
  */
 
 /**
@@ -603,6 +622,14 @@ export function createViewer(options) {
     } catch (e) { /* ignore: scroll restore is best-effort */ }
     viewerState = 'streaming';
     iframe.style.display = '';
+    // The 'loaded' event exists because handleSnapshot adopts the new
+    // identity synchronously while the mirror document loads later, and
+    // mutations sent before this load are dropped (or miss against the
+    // cleared identity index). Hosts that drive snapshots themselves (the
+    // player) wait for this event before sending that snapshot's
+    // mutations. It is the LAST statement so the viewer is already
+    // streaming and un-hidden when handlers run.
+    notifyLoaded();
   });
   root.appendChild(iframe);
 
@@ -664,6 +691,7 @@ export function createViewer(options) {
   };
   var stateListeners = new Set();
   var healthListeners = new Set();
+  var loadedListeners = new Set(); // 'loaded' subscribers; never replayed
   var disconnectTimer = null;
   var active = { streamSessionId: '', snapshotId: 0 };
   var lastScroll = { x: 0, y: 0 };
@@ -793,6 +821,26 @@ export function createViewer(options) {
     });
   }
 
+  /**
+   * Tell 'loaded' subscribers that the current snapshot's mirror document
+   * finished loading. Each handler gets its own fresh payload copy; a
+   * throwing handler is contained to the logger and never starves the
+   * others. Iterates a copy so a handler may unsubscribe itself.
+   */
+  function notifyLoaded() {
+    var event = {
+      streamSessionId: active.streamSessionId || '',
+      snapshotId: active.snapshotId || 0
+    };
+    Array.from(loadedListeners).forEach(function (handler) {
+      try {
+        handler({ streamSessionId: event.streamSessionId, snapshotId: event.snapshotId });
+      } catch (err) {
+        logger.error('[Renderer] event handler failed', 'loaded', err);
+      }
+    });
+  }
+
   function notifyHealth() {
     var event = healthSnapshot();
     healthListeners.forEach(function (handler) {
@@ -838,8 +886,17 @@ export function createViewer(options) {
   }
 
   function on(eventName, handler) {
-    if ((eventName !== 'state' && eventName !== 'health') || typeof handler !== 'function') {
+    if ((eventName !== 'state' && eventName !== 'health' && eventName !== 'loaded') ||
+        typeof handler !== 'function') {
       throw new Error('viewer-event-unsupported');
+    }
+    if (eventName === 'loaded') {
+      // No immediate call: 'loaded' reports future document loads only and
+      // never replays loads that happened before the subscription.
+      loadedListeners.add(handler);
+      return function unsubscribeViewerEvent() {
+        loadedListeners.delete(handler);
+      };
     }
     var listeners = eventName === 'state' ? stateListeners : healthListeners;
     listeners.add(handler);
@@ -2215,6 +2272,7 @@ export function createViewer(options) {
     lastTransportStatus = {};
     stateListeners.clear();
     healthListeners.clear();
+    loadedListeners.clear();
     viewerState = 'waiting';
   }
 
