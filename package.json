@@ -61,6 +61,11 @@
       "import": "./src/recorder/index.js",
       "default": "./src/recorder/index.js"
     },
+    "./player": {
+      "types": "./dist/types/player/index.d.ts",
+      "import": "./src/player/index.js",
+      "default": "./src/player/index.js"
+    },
     "./relay": {
       "types": "./dist/types/relay/index.d.ts",
       "import": "./src/relay/index.js",
