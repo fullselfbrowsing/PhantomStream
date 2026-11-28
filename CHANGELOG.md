@@ -2,7 +2,9 @@
 
 All notable changes to `@full-self-browsing/phantom-stream` are documented here. The project follows semantic versioning.
 
-## Unreleased
+## 0.3.0 — 2026-11-28
+
+Record and playback. A capture stream can now be saved as a timestamped recording and played back later like a video, through the same sanitized, sandboxed viewer as a live stream. This release also fixes body-level elements that the capture silently dropped. No breaking API changes.
 
 ### Added
 
@@ -12,6 +14,10 @@ All notable changes to `@full-self-browsing/phantom-stream` are documented here.
 ### Fixed
 
 - **Stream elements added directly to `<body>` and changes to `<body>` attributes.** Toasts, modals, and portals that a page appends straight under `<body>` after the snapshot, and attribute changes on `<body>` itself such as a `modal-open` class, were dropped silently with no diff, no stale miss, and no resync, because `<body>` never received a node id. Capture now addresses the main document body with a reserved identity, `BODY_NID`, carried on every snapshot as `bodyNid`, and the viewer indexes its mirror `<body>` under it, so these additions, their removal, and body attribute changes reach the mirror. The body `style` attribute stays on the snapshot shell style and is never streamed. Bare text directly under `<body>` and same origin frames are unchanged. Viewers older than this fix treat the new body level operations as stale misses and recover through the existing resync path. Hosts that put their own UI directly under `<body>` should exclude it with `skipElement`, as the viewer already requires.
+
+### Quality
+
+Full suite green at 756 of 756 (44 new tests, including a real Chromium record and replay test), differential oracle at 52 of 52 with the new D28 ledger entries, generated types clean.
 
 ## 0.2.1 — 2026-06-22
 
