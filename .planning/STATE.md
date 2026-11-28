@@ -182,6 +182,7 @@ None yet.
 | 261127-u5c | Stream body-level appends and body attribute changes via a reserved BODY_NID (toasts, modals, portals were dropped) | 2026-11-28 | 2fe384a..8fd00d1 | [261127-u5c-fix-body-append-drop](./quick/261127-u5c-fix-body-append-drop/) |
 | 261127-v9q | Record and playback: viewer `loaded` event, `./recorder` (timestamped keyframe chunks, host marks) and `./player` (seek, speed, inert mirror) + Chromium end-to-end test | 2026-11-28 | 0608f9a..8110aa7 | [261127-v9q-recorder-player-modules](./quick/261127-v9q-recorder-player-modules/) |
 | fast | Release prep 0.3.0 (version bump in package.json + lock, CHANGELOG dated, package:check + publish dry run green) | 2026-11-28 | 3a1fdaf | — |
+| fast | CI: pin runners to ubuntu-24.04 (ubuntu-latest is 26.04, unsupported by Playwright 1.60) | 2026-11-28 | f16d493 | — |
 
 ## Deferred Items
 
