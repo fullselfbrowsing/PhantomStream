@@ -13,8 +13,8 @@
 // Mode 2 (ref-vs-EXTRACTED, the phase exit bar): the same matrix with side B
 // flipped to src/capture/index.js behind a flush-less loopback transport.
 // Every intentional divergence must be a declared ledger entry (D1 in
-// pause-resume, D6 in text-childlist, D7 in sanitize-divergence, and
-// D24-scoped Phase 8 protocol extensions); any
+// pause-resume, D6 in text-childlist, D7 in sanitize-divergence, D28 in
+// body-level-mutations, and D24-scoped Phase 8 protocol extensions); any
 // undeclared divergence fails the suite, and stale-entry detection (LAST test
 // in the file) proves every mismatch-kind ledger entry actually matched a real
 // divergence.
@@ -25,7 +25,7 @@ import { readFileSync } from 'node:fs';
 import { createReferenceSide, createExtractedSide, runScenario } from './harness.js';
 import { normalizeReference, normalizeExtracted, canonicalizeIdentity, compareStreams } from './normalize.js';
 import { DIVERGENCES } from './divergence-ledger.js';
-import { STREAM, DIFF_OP } from '../../src/protocol/messages.js';
+import { STREAM, DIFF_OP, BODY_NID } from '../../src/protocol/messages.js';
 import * as basicMutations from './scenarios/basic-mutations.js';
 import * as snapshotOnly from './scenarios/snapshot-only.js';
 import * as mutationBurst from './scenarios/mutation-burst.js';
@@ -34,6 +34,7 @@ import * as scroll from './scenarios/scroll.js';
 import * as dialog from './scenarios/dialog.js';
 import * as pauseResume from './scenarios/pause-resume.js';
 import * as textChildlist from './scenarios/text-childlist.js';
+import * as bodyLevelMutations from './scenarios/body-level-mutations.js';
 import * as sanitizeDivergence from './scenarios/sanitize-divergence.js';
 import * as phase8ProtocolExtensions from './scenarios/phase8-protocol-extensions.js';
 import * as cssomCaptureMode from './scenarios/cssom-capture-mode.js';
@@ -54,6 +55,7 @@ const MATRIX = [
   { fixture: 'basic.html', scenario: scroll, config: {} },
   { fixture: 'basic.html', scenario: pauseResume, config: {} },
   { fixture: 'basic.html', scenario: textChildlist, config: {} },
+  { fixture: 'basic.html', scenario: bodyLevelMutations, config: {} },
   { fixture: 'sanitize-corpus.html', scenario: sanitizeDivergence, config: {} },
   { fixture: 'heavy-realistic.html', scenario: snapshotOnly, config: {} },
   { fixture: 'heavy-realistic.html', scenario: structuralOps, config: {} },
@@ -561,6 +563,72 @@ for (const entry of MATRIX) {
         extMedia.some((msg) => msg.payload.event === 'timeupdate'),
         'extracted stream carries the throttled timeupdate heartbeat'
       );
+    } else if (entry.scenario.name === 'body-level-mutations') {
+      // D28 territory: the extracted core addresses the main <body> as the
+      // reserved BODY_NID (capture README E5), so direct body children and
+      // body attribute changes stream where the reference emits NOTHING --
+      // <body> never carries a nid on the reference side.
+      assert.ok(
+        matched.has('D28-body-level-mutations'),
+        'body-level-mutations exercises ledger entry D28'
+      );
+      assert.equal(
+        matched.size, 1,
+        `only D28 consulted in body-level-mutations (matched: ${[...matched].join(', ')})`
+      );
+
+      // The reference really DROPS every body-level record...
+      assert.equal(
+        refStream.filter((msg) => msg.type === STREAM.MUTATIONS).length, 0,
+        'reference emits no wire signal for body-level mutations'
+      );
+
+      // ...the snapshots differ only by the absorbed D28 mapping key...
+      const extSnapshot = extStream.find((msg) => msg.type === STREAM.SNAPSHOT);
+      const refSnapshot = refStream.find((msg) => msg.type === STREAM.SNAPSHOT);
+      assert.equal(extSnapshot.payload.bodyNid, BODY_NID, 'extracted snapshot carries the reserved body identity');
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(refSnapshot.payload, 'bodyNid'),
+        false,
+        'reference snapshot has no body identity'
+      );
+
+      // ...and the extracted side emits exactly three batches: the toast add,
+      // the banner add, and the body class attr. The body style change emits
+      // nothing (the snapshot shell bodyStyle owns it).
+      const extBatches = extStream.filter((msg) => msg.type === STREAM.MUTATIONS);
+      assert.equal(extBatches.length, 3, 'extracted emits exactly three MUTATIONS batches');
+
+      const toastOps = extBatches[0].payload.mutations;
+      assert.equal(toastOps.length, 1, 'batch 1 is exactly one op');
+      assert.equal(toastOps[0].op, DIFF_OP.ADD);
+      assert.equal(toastOps[0].parentNid, BODY_NID, 'the toast add is parented on BODY_NID');
+      assert.equal(toastOps[0].beforeNid, null, 'the toast is appended last');
+      assert.ok(toastOps[0].html.includes('id="body-toast"'), 'batch 1 carries the toast subtree');
+
+      const bannerOps = extBatches[1].payload.mutations;
+      assert.equal(bannerOps.length, 1, 'batch 2 is exactly one op');
+      assert.equal(bannerOps[0].op, DIFF_OP.ADD);
+      assert.equal(bannerOps[0].parentNid, BODY_NID, 'the banner add is parented on BODY_NID');
+      assert.equal(
+        bannerOps[0].beforeNid,
+        extSnapshot.payload.nodeIds[0],
+        'the banner lands before the first body element (beforeNid logic unchanged)'
+      );
+      assert.ok(bannerOps[0].html.includes('id="body-banner"'), 'batch 2 carries the banner subtree');
+
+      assert.deepEqual(
+        extBatches[2].payload.mutations,
+        [{ op: DIFF_OP.ATTR, nid: BODY_NID, attr: 'class', val: 'modal-open' }],
+        'batch 3 is the body class attr op on BODY_NID'
+      );
+
+      const extOps = extBatches.flatMap((msg) => msg.payload.mutations);
+      assert.equal(
+        extOps.some((op) => op.nid === BODY_NID && String(op.attr || '').toLowerCase() === 'style'),
+        false,
+        'no body style op is ever streamed'
+      );
     } else {
       // D1/D6/D7/D24 (and any future mismatch entry) must stay scoped:
       // every scenario other than the named divergence scenarios compares
@@ -731,6 +799,39 @@ test('a broken resume (post-resume MUTATIONS missing) is NOT excused by D1 -- th
 
   assert.throws(
     () => compareStreams(refStream, broken, entry.fixture, entry.scenario.name, DIVERGENCES),
+    /UNDECLARED DIVERGENCE/
+  );
+});
+
+test('body-level-mutations with an EMPTY ledger throws UNDECLARED DIVERGENCE -- D28 is load-bearing', async () => {
+  const entry = MATRIX.find((p) => p.scenario === bodyLevelMutations);
+  const { refStream, extStream } = await captureFlippedPair(entry);
+
+  // The divergence is REAL: without the ledger, the exact same stream pair
+  // that passes above must fail loudly. This proves D28 is the thing
+  // permitting the extracted-only body-level batches, not a comparison blind
+  // spot.
+  assert.throws(
+    () => compareStreams(refStream, extStream, entry.fixture, entry.scenario.name, []),
+    /UNDECLARED DIVERGENCE/
+  );
+});
+
+test('a SNAPSHOT bodyNid other than BODY_NID is not absorbed -- the D28 mapping is exact', async () => {
+  const entry = MATRIX.find((p) => p.scenario === basicMutations);
+  const { refStream, extStream } = await captureFlippedPair(entry);
+
+  // structuredClone: the flipped pair is cached and shared with the matrix
+  // test above, so tamper with a private copy only.
+  const tampered = structuredClone(extStream);
+  const snapshot = tampered.find((msg) => msg.type === STREAM.SNAPSHOT);
+  assert.equal(snapshot.payload.bodyNid, BODY_NID, 'the extracted snapshot carries BODY_NID');
+  snapshot.payload.bodyNid = '1';
+
+  // normalize.js adds the key to the reference only for the exact reserved
+  // value, so any other bodyNid must stay an undeclared divergence.
+  assert.throws(
+    () => compareStreams(refStream, tampered, entry.fixture, entry.scenario.name, DIVERGENCES),
     /UNDECLARED DIVERGENCE/
   );
 });

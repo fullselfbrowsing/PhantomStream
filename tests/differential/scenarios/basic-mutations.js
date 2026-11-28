@@ -18,8 +18,9 @@ export async function run(side, settle) {
   await settle(side.window);
 
   // Group 2: append a new element with children to a tracked parent -> one add op.
-  // (document.body itself carries no nid -- the serializer's TreeWalker starts
-  // below the root -- so the append target must be an element inside body.)
+  // (The reference never tracks document.body, so a body-level append is a
+  // declared divergence -- ledger D28, body-level-mutations scenario -- and
+  // this scenario appends inside a tracked element to stay byte-equivalent.)
   const card = document.createElement('section');
   card.setAttribute('id', 'appended-card');
   const heading = document.createElement('h2');

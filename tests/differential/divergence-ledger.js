@@ -263,8 +263,9 @@ function isAddStyleOnlyMutationBatch(refMsg, extMsg, scenarioName) {
  * Declared divergences between the reference capture and the extracted core.
  * Mismatch-kind entries are scenario-pinned: D1 (resume semantics), D6
  * (text-node childList fidelity fix), D7 (capture-side sanitization and
- * masking), and D24 Phase 8 protocol extensions. Everything else the oracle
- * compares is required to be byte-equivalent after normalization.
+ * masking), D24 Phase 8 protocol extensions, and D28 (body-level mutations
+ * addressed by the reserved BODY_NID). Everything else the oracle compares is
+ * required to be byte-equivalent after normalization.
  * @type {DivergenceEntry[]}
  */
 export const DIVERGENCES = [
@@ -754,9 +755,60 @@ export const DIVERGENCES = [
       'cssom-capture-mode',
       'static-assets',
       'media-playback-sync',
+      'body-level-mutations',
     ],
     appliesTo() {
       return false;
+    },
+  },
+  {
+    id: 'D28-body-level-mutations',
+    kind: 'mismatch',
+    description:
+      'The reference resolves add-op parents and attr targets through dataset nid '
+      + 'reads (reference/extension/dom-stream.js childList and attributes branches), '
+      + 'and <body> never carries one, so childList records that target the body '
+      + '(toasts, modals, portals appended directly to it) and attribute changes on '
+      + 'the body itself are silently dropped: no op, no stale miss, no resync. The '
+      + 'extracted core addresses the main body as BODY_NID, so direct body children '
+      + 'emit add ops with parentNid BODY_NID (beforeNid logic unchanged) and body '
+      + 'attribute changes emit attr ops on BODY_NID except style, producing '
+      + 'extracted-only trailing MUTATIONS messages the reference stream lacks.',
+    rationale:
+      'Deliberate fidelity FIX divergence in the D6 tradition (quick task '
+      + '261127-u5c): reference parity here would preserve a silent data-loss bug. '
+      + 'Body style stays owned by the snapshot shell bodyStyle, so body style changes '
+      + 'emit nothing on either side. Bare text directly under the body keeps the '
+      + 'reference drop (a text op applies as textContent= and would flatten the whole '
+      + 'mirror body). Same-origin frames are unchanged (their bodies already carry '
+      + 'counter nids). Documented as src/capture/README.md entry E5; pinned by the '
+      + 'body-level-mutations scenario here and end to end by '
+      + 'tests/renderer-loopback.test.js.',
+    affectedMessages: [STREAM.MUTATIONS],
+    affectedScenarios: ['body-level-mutations'],
+    appliesTo(refMsg, extMsg, scenarioName) {
+      // The scenario guard is load-bearing (same discipline as D1/D6): a
+      // body-level divergence surfacing in any OTHER scenario must still
+      // hard-fail as UNDECLARED DIVERGENCE.
+      if (scenarioName !== 'body-level-mutations') return false;
+
+      // D28's exact shape: an EXTRACTED-ONLY trailing message (the reference
+      // drops every body-level record, so the extracted stream is longer) that
+      // is a MUTATIONS batch composed PURELY of body-level ops -- adds whose
+      // parent is BODY_NID and non-style attr ops on BODY_NID. Any
+      // reference-side counterpart, any other message type, or any other op
+      // mixed into the batch stays undeclared.
+      if (refMsg !== undefined || extMsg === undefined) return false;
+      if (extMsg.type !== STREAM.MUTATIONS) return false;
+      const ops = (extMsg.payload && extMsg.payload.mutations) || [];
+      return Array.isArray(ops)
+        && ops.length > 0
+        && ops.every((op) => !!op && (
+          (op.op === DIFF_OP.ADD && op.parentNid === BODY_NID)
+          || (op.op === DIFF_OP.ATTR
+            && op.nid === BODY_NID
+            && String(op.attr || '').toLowerCase() !== 'style')
+        ));
     },
   },
   {
