@@ -260,6 +260,69 @@ Fast check: if a stylesheet is blocked, inspect fallback reasons such as
 `cssRules-blocked`, `href-relinked`, `adapter-fetch`, or `computed-fallback`.
 PhantomStream never performs hidden network fetches.
 
+## Record and Play Back
+
+Use this when you want to review a session after the fact: scrub to any
+moment, replay it at speed, and jump between agent actions, without touching
+the original site again.
+
+Prerequisites:
+
+- A capture you already start and stop (any adapter or the embedded path).
+- Somewhere to keep the recording JSON (a file, a database row, or object
+  storage).
+- A container element attached to the document for playback.
+
+Record on the capture side:
+
+```js
+import { createCapture } from '@full-self-browsing/phantom-stream/capture';
+import { createRecorder } from '@full-self-browsing/phantom-stream/recorder';
+
+const recorder = createRecorder();
+const capture = createCapture({ transport: recorder.transport, maskInputs: true });
+
+capture.start();
+recorder.mark('action', { label: 'Click "Checkout"' });
+// ...
+capture.stop(); // stamps the recording's end time
+await save(JSON.stringify(recorder.toRecording({ title: 'checkout run' })));
+```
+
+Play back on the viewer side:
+
+```js
+import { createPlayer } from '@full-self-browsing/phantom-stream/player';
+
+const player = createPlayer({
+  container: document.getElementById('replay'),
+  recording: JSON.parse(await load()),
+  skipIdleMs: 1000
+});
+
+await player.seek(0);
+player.on('marker', (m) => addChip(m.t, m.label)); // render labels with textContent
+player.play({ speed: 4 });
+```
+
+For streaming upload, pass `onChunk` to `createRecorder` and store each
+keyframe chunk; `src/recorder/README.md` shows how to rebuild a recording
+from chunks and how to record while also streaming live.
+
+Expected success signal: the mirror shows the first snapshot after
+`seek(0)`, `play()` advances `currentTime` through the recording, and a
+`marker` event fires for each `recorder.mark()`.
+
+Fast check:
+
+```js
+import { validateRecording } from '@full-self-browsing/phantom-stream/recorder';
+
+console.log(validateRecording(recording)); // { ok: true }
+const last = player.markers().at(-1);
+if (last) await player.seek(last.t); // the mirror shows that moment
+```
+
 ## Security Checklist
 
 Read [SECURITY.md](SECURITY.md) before embedding a viewer in a product.
@@ -287,3 +350,4 @@ match on a PhantomStream mirror iframe.
 | Styles drift after class changes | Try `styleMode: 'cssom'` and inspect `styleStrategy.fallbacks`. |
 | Bookmarklet fails silently | Listen for `phantomstream:bookmarklet-error` and check page CSP. |
 | Private text appears in the mirror | Add `blockSelector`, `maskTextSelector`, or `maskInputs`; masking must happen capture-side. |
+| Playback seek never resolves | Confirm the player container is attached to the document; the mirror only loads in a connected iframe. |

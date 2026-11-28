@@ -4,6 +4,11 @@ All notable changes to `@full-self-browsing/phantom-stream` are documented here.
 
 ## Unreleased
 
+### Added
+
+- **Record a capture stream and play it back.** The new `recorder` subpath is a capture transport: `createRecorder()` stamps every message capture sends into a portable JSON recording, adds host timeline marks and agent overlays, and can emit keyframe aligned chunks for streaming upload instead of holding the whole session in memory. The new `player` subpath replays a recording through `createViewer`, so playback runs the same sanitizers, CSP, sandbox, and asset gate as a live stream. `createPlayer()` rebuilds any moment from the nearest snapshot, plays at 0.25x to 16x, can skip idle gaps, and emits time, marker, state, and ended events. The playback mirror is inert by default, so clicks and keys never reach mirrored links or forms. Both modules are also exported from the package root.
+- **Viewer `loaded` event.** `viewer.on('loaded', handler)` reports `{ streamSessionId, snapshotId }` each time a snapshot's mirror document finishes loading, after the viewer starts streaming it. Hosts that drive snapshots themselves wait for it before sending that snapshot's mutations, which the viewer would otherwise drop. It does not replay loads that happened before the subscription.
+
 ### Fixed
 
 - **Stream elements added directly to `<body>` and changes to `<body>` attributes.** Toasts, modals, and portals that a page appends straight under `<body>` after the snapshot, and attribute changes on `<body>` itself such as a `modal-open` class, were dropped silently with no diff, no stale miss, and no resync, because `<body>` never received a node id. Capture now addresses the main document body with a reserved identity, `BODY_NID`, carried on every snapshot as `bodyNid`, and the viewer indexes its mirror `<body>` under it, so these additions, their removal, and body attribute changes reach the mirror. The body `style` attribute stays on the snapshot shell style and is never streamed. Bare text directly under `<body>` and same origin frames are unchanged. Viewers older than this fix treat the new body level operations as stale misses and recover through the existing resync path. Hosts that put their own UI directly under `<body>` should exclude it with `skipElement`, as the viewer already requires.

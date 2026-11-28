@@ -26,6 +26,7 @@ while ensuring configured private content never leaves the captured page.
 | Shadow root, same-origin frame, or subtree recovery HTML | New HTML insertion surface in the mirror | Same `sanitizeForWire` capture chokepoint, render-side `sanitizeFragment`, CSP meta, and no-`allow-scripts` sandbox |
 | Cross-origin iframe content | Browser-origin data leakage | Capture never reads cross-origin iframe content; renderer shows content-free placeholders only |
 | Live value diffs | Typed values bypass snapshot masking | `DIFF_OP.VALUE` payloads route through capture-side value masking before transport |
+| Stored recordings replayed later | Page content at rest; hostile recording replay | Capture-side masking before recording; playback only through `createViewer`; inert playback mirror (section 8) |
 | Future serialization path bypass | A new writer skips sanitization or masking | Static scan in `tests/security-chokepoint-purity.test.js` |
 | New renderer `innerHTML` sink or sandbox weakening | Render-side defense bypass | InnerHTML allowlist and `allow-scripts` forbidden scan |
 | Security contract rot | Docs stop matching shipped controls | `docs/SECURITY.md` marker guard in the purity test |
@@ -228,6 +229,8 @@ Hosts embedding PhantomStream must preserve these rules:
   never move the asset fetch gate after the URL is written into the mirror (a post-write
   gate is too late -- the browser has already issued the GET). Widen reachable origins
   only through `allowAssetOrigins` / the `assetOriginPolicy` hook.
+- Never replay a recording outside `createPlayer` or `createViewer`, and never set
+  `inert: false` on a player for recordings you do not trust.
 
 ## 6. Viewer-side resource fetching
 
@@ -385,3 +388,31 @@ Closed shadow roots, cross-origin iframe content, and media stream pixels remain
 non-captured content. PhantomStream does not bypass those browser boundaries.
 CSSOM mode is stylesheet capture only; it does not capture protected browser
 content or weaken the sanitizer, CSP, or sandbox constraints.
+
+## 8. Recordings and playback
+
+The recorder (`src/recorder/`) stores a capture stream, and the player (`src/player/`) replays it
+later through `createViewer`. Five rules apply:
+
+1. **Recordings hold page content at rest.** A recording is the post-masking wire content: DOM
+   text, attribute values, unmasked form values, overlay labels, and host mark data. Masking
+   happens in capture, before a message reaches the recorder, so configure `blockSelector`,
+   `maskTextSelector`, and `maskInputs` before recording. Protect stored recordings like the live
+   stream: access control, retention limits, and encryption at rest.
+2. **A recording is attacker-influenced input,** exactly like a live stream, and it may also have
+   been tampered with between recording and playback. The player writes no HTML: it routes every
+   payload through `createViewer`, so playback gets the same render sanitizers, srcdoc CSP, and
+   sandbox (exactly `allow-same-origin`) as a live mirror. `validateRecording` checks structure
+   only (format, version, bounds, event shape, time order, and a renderable snapshot); it is not
+   a content filter.
+3. **The player is inert by default.** A sandboxed srcdoc frame runs no script, but it can still
+   navigate itself when a mirrored link is clicked. The player sets `inert`,
+   `pointer-events: none`, and `tabindex="-1"` on its mirror iframe, so pointer and keyboard
+   input never reach mirrored links or forms. `inert: false` is for trusted recordings only.
+4. **The asset policy applies at playback time.** Images and media load by reference when the
+   recording is played, possibly long after it was made, through the same fail-closed gate
+   (section 6). For untrusted recordings use `mediaMode: 'poster'` or `mediaMode: 'off'`, or an
+   `assetOriginPolicy`. Playback reveals the viewer's network identity (address and timing) to
+   every asset origin the recording references.
+5. **Host marks and overlay labels are data.** Render marker payloads and overlay labels with
+   `textContent`, never as HTML, as with dialog and overlay text everywhere else.

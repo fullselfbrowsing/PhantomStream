@@ -283,3 +283,70 @@ explicit browser/security boundaries or intentional default-mode tradeoffs:
    by reference, not by pixel. Closed shadow roots and cross-origin iframe
    content remain the standing browser security boundaries; the framework
    documents them as non-captured content rather than faking or bypassing them.
+
+## 7. Record and playback
+
+The standalone package adds after-the-fact playback on top of the same
+pipeline. Capture is unchanged and the viewer gains only a `loaded` event: the
+recorder sits where a live transport would, and the player sits where a relay
+would.
+
+- **The recorder is a capture transport** (`src/recorder/`). `createRecorder()`
+  returns `{ send, flush }` as `recorder.transport`, and capture sends into it
+  exactly what it would send to a live transport. Each message is stamped
+  `{ t, type, payload }` with `t = max(now(), previous t)`, so a recording is
+  the post-masking wire stream on a non-decreasing timeline. `STREAM.READY` is
+  dropped by default, `capture.stop()` calls `flush()` to stamp the end time,
+  and hosts add `host:mark` timeline entries and identity-stamped overlays.
+  The format is `phantomstream-recording/1`:
+  `{ format, version, startedAt, endedAt, meta, events }`, checked
+  structurally by `validateRecording`.
+- **Keyframe-aligned chunks.** With `onChunk`, the recorder retains nothing:
+  every snapshot opens a new chunk, and chunks are also cut by event count,
+  by time span, or by `flush()`. A chunk that starts with a snapshot is a
+  keyframe, so storage can keep, drop, or fetch history in keyframe units, and
+  the concatenated chunk events rebuild the recording.
+- **The player is `createViewer` behind a private transport** (`src/player/`).
+  It feeds recorded messages through the viewer's own dispatch, so playback
+  runs the same sanitizers, srcdoc CSP, sandbox, and asset gate as a live
+  stream, and the player writes no HTML itself.
+- **Seek is a keyframe plus a forward apply.** A seek feeds the nearest
+  snapshot at or before the target (else the first), waits for the viewer's
+  `loaded` event, then applies every later event up to the target. The event
+  exists because a snapshot adopts its identity synchronously while its
+  document loads later, and the viewer drops mutations that arrive before that
+  load. At most one snapshot load is in flight: overlapping seeks resolve to
+  the last one, and a forward seek inside the loaded keyframe window applies
+  only the new events.
+- **Play is a frame clock.** It advances by `requestAnimationFrame` time times
+  speed (0.25x to 16x), holds while a reached snapshot loads, and can cap idle
+  gaps with `skipIdleMs`. Host marks surface as `marker` events.
+- **Overlay re-apply.** An anchored overlay is positioned when its message
+  arrives, so the player re-dispatches the latest overlay after each load and
+  each mutation batch. The agent highlight follows its element and hides once
+  that element is removed.
+- **Media `sentAt` rebase.** Recorded `STREAM.MEDIA` payloads carry the capture
+  clock. The player rewrites `sentAt` onto the playback clock, on a copy, so
+  the drift reconciler expects the recorded media position at the playback
+  time.
+- **Bounded resync.** The viewer's `CONTROL.START` resync request becomes a
+  forced re-seek of the current time, at most once per keyframe window until
+  the next host seek, so a drifting recording can never loop.
+- **Inert mirror.** The playback iframe gets `inert`, `pointer-events: none`,
+  and `tabindex="-1"` by default, because a sandboxed srcdoc frame can still
+  navigate itself when a mirrored link is clicked.
+
+Boundaries:
+
+1. **Recorded subtree responses cannot replay.** `STREAM.SUBTREE_RESPONSE`
+   messages answer request ids that a fresh playback viewer never issued, so
+   the player skips them, and subtrees that were truncated at snapshot time
+   stay truncated in playback.
+2. **Computed style mode freezes box sizes at snapshot time.** Drift
+   accumulates until the next snapshot. For long sessions prefer
+   `styleMode: 'cssom'`, or mint fresh keyframes with `capture.start()` at
+   quiet points, which also bounds seek cost.
+3. **Assets load by reference at playback time.** Images and media may have
+   changed or expired since the recording was made, and fetching them reveals
+   the viewer's network identity to those origins (see `SECURITY.md`,
+   section 8).

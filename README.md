@@ -114,6 +114,7 @@ Core mechanisms (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full t
 | **Drift-corrected playback** | Video and audio play from the source URL, driven cross-realm from the parent so no player code runs in the sandbox. A pure reconciler holds small drift in tolerance, hard-seeks on large drift, and rejoins the live edge. |
 | **Adaptive streaming with fallback** | HLS and DASH play through an optional lazy player, and adapters surface manifest URLs as opt-in hints. Media that cannot be referenced degrades to a poster with an observable reason, so the mirror never breaks. `hls.js` is an optional peer dependency, so the published module stays dependency-free. |
 | **Fail-closed media fetch** | An https-only origin policy blocks private and internal ranges, a `mediaMode` switch gates playable sources, a string-layer gate runs before `srcdoc` parse, and a document-level no-referrer policy sends no credentials by default. |
+| **Record and play back** | The recorder timestamps the capture stream into a portable JSON recording, with optional keyframe chunks for streaming upload. The player rebuilds any moment from the nearest snapshot, plays at 0.25x to 16x, skips idle gaps, and keeps the mirror inert. |
 | **Playwright adapter** | Drop the capture core into a Playwright or CDP page through a ready-made adapter, including authorized reverse remote control. |
 | **Pluggable transport** | Capture, viewer, and relay all talk through a small transport seam, so the same core runs over WebSocket, an in-page loopback channel, or any channel you supply. |
 
@@ -195,6 +196,39 @@ server.listen(8787);
 
 Clients join a room by passing `?room=<id>&role=source|viewer` on the connection URL. See `examples/two-tab-demo/server.js` for the full room and role wiring.
 
+**Record a session and play it back** (the recorder is a capture transport, and the player replays a recording in an inert viewer):
+
+```js
+import { createCapture } from '@full-self-browsing/phantom-stream/capture';
+import { createRecorder } from '@full-self-browsing/phantom-stream/recorder';
+
+const recorder = createRecorder();
+const capture = createCapture({
+  transport: recorder.transport,
+  skipElement: (el) => el.id === 'my-own-overlay'
+});
+
+capture.start();
+// ... later
+capture.stop(); // flushes pending diffs and stamps the end time
+const text = JSON.stringify(recorder.toRecording({ title: 'checkout run' }));
+```
+
+```js
+import { createPlayer } from '@full-self-browsing/phantom-stream/player';
+
+const player = createPlayer({
+  container: document.getElementById('replay'),
+  recording: JSON.parse(text)
+});
+
+await player.seek(0);      // nothing renders until the first seek or play
+player.play({ speed: 2 }); // 0.25x to 16x
+player.on('marker', (m) => console.log(m.t, m.kind)); // host marks from recorder.mark()
+```
+
+A recording holds page content, so configure masking before you record (see [docs/SECURITY.md](docs/SECURITY.md)). `src/recorder/README.md` covers keyframe chunks for streaming upload and recording while also streaming live.
+
 **Run the tests and demos** straight from the repository:
 
 ```bash
@@ -213,6 +247,8 @@ src/                          The framework
   protocol/                   Wire types, LZ envelope, shared constants, session identity
   capture/                    Page-side snapshot + MutationObserver diff streaming
   renderer/                   Viewer reconstruction: snapshot, diff apply, overlays
+  recorder/                   Timestamped capture transport and the portable recording format
+  player/                     Seekable, speed-controlled, inert playback through the viewer
   relay/                      Transport-agnostic routing core + WebSocket backend
   transport/websocket.js      Browser-compatible WebSocket transport for both ends
   adapters/                   Playwright / CDP injection adapter
@@ -233,7 +269,7 @@ bin/phantom-stream.js         CLI entry point for the demos
 
 | Document | What it covers |
 |---|---|
-| [docs/QUICKSTARTS.md](docs/QUICKSTARTS.md) | Installable package paths for embedded loopback, WebSocket demo, Playwright/CDP, extension MV3, bookmarklet, and CSSOM mode |
+| [docs/QUICKSTARTS.md](docs/QUICKSTARTS.md) | Installable package paths for embedded loopback, WebSocket demo, Playwright/CDP, extension MV3, bookmarklet, CSSOM mode, and record and play back |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | End-to-end technical description of the capture, transport, relay, and renderer pipeline, plus known limitations |
 | [docs/SECURITY.md](docs/SECURITY.md) | The embed security contract: threat model, sanitization, masking, CSP, and sandbox guarantees |
 | [docs/DESIGN-HISTORY.md](docs/DESIGN-HISTORY.md) | How the system evolved, what failed along the way, and why the current shape won |
@@ -256,6 +292,7 @@ bin/phantom-stream.js         CLI entry point for the demos
 | Reference demos: two-tab, Playwright, and embedded loopback | Shipped |
 | Fidelity completion: WeakMap identity, nodeIds sidecars, shadow DOM, same-origin iframes, subtree recovery, and CSSOM mode | Shipped |
 | Asset and media streaming by reference: static assets, drift-corrected video and audio sync, adaptive HLS/DASH with fallback, and media security | Shipped |
+| Record and playback: timestamped recorder with keyframe chunks and a seekable, inert player | Unreleased |
 | Evaluation harness: bandwidth, latency, and fidelity against WebRTC, CDP screencast, and rrweb | Planned |
 | Research paper draft | Planned |
 
