@@ -40,7 +40,7 @@ import { sanitizeFragment, scrubCssText, parseSrcsetCandidates } from './sanitiz
 import { createOverlays, mapRectToHost, OVERLAY_CSS } from './overlays.js';
 import { classifyAssetOrigin } from './asset-policy.js';
 import { createMediaPlayer } from './media-player.js';
-import { STREAM, CONTROL, isCurrentStream } from '../protocol/messages.js';
+import { STREAM, CONTROL, BODY_NID, isCurrentStream } from '../protocol/messages.js';
 import { reconcileMediaDrift, DEFAULT_MEDIA_RECONCILE_CONFIG } from '../protocol/media-reconcile.js';
 
 // ---- Phase 12 (MSEC-01/MSEC-02): the renderer pre-write fetch gate ----
@@ -230,8 +230,9 @@ export function gateAssetUrl(url, ctx) {
  *   Hide the local node highlight. Idempotent.
  * @property {(nid: string|number, options?: {reason?: string}) => string|null} requestSubtree
  *   Request a bounded fresh subtree for an indexed truncated marker. Returns
- *   the generated requestId, or null when the nid is invalid, missing, or
- *   already in flight.
+ *   the generated requestId, or null when the nid is invalid, missing,
+ *   already in flight, or the reserved BODY_NID (the body is a structural
+ *   anchor, not a recoverable subtree).
  * @property {(kind: string, renderFn: (payload: *, anchorRect: ?Object, layer: Element) => void) => void} registerOverlay
  *   Register a custom overlay kind (delegates to the overlays registry --
  *   the host-facing extension seam from D-10).
@@ -566,7 +567,7 @@ export function createViewer(options) {
         // consistent on the live mirror DOM.
         gateFragmentAssets(scrubDoc.body);
         if (lastSnapshotPayload) {
-          resetIdentityIndex(scrubDoc, lastSnapshotPayload.nodeIds || []);
+          resetIdentityIndex(scrubDoc, lastSnapshotPayload.nodeIds || [], lastSnapshotPayload.bodyNid);
           installStyleSources(scrubDoc, lastSnapshotPayload.styleSources || [], { kind: 'document' });
           installShadowRoots(scrubDoc, lastSnapshotPayload.shadowRoots || []);
           installFrames(scrubDoc, lastSnapshotPayload.frames || []);
@@ -911,6 +912,10 @@ export function createViewer(options) {
     if (nid === undefined || nid === null) return null;
     var key = String(nid);
     if (!key) return null;
+    // The body is a structural anchor, not a recoverable subtree (capture
+    // answers a body request content-free 'untracked'); hosts that need a
+    // full refresh call stop() then start() on the capture.
+    if (key === BODY_NID) return null;
     var target = resolveIndexedNode(key);
     if (!target) return null;
     if (pendingSubtreeRequests.has(key)) return null;
@@ -1041,7 +1046,7 @@ export function createViewer(options) {
     }
   }
 
-  function resetIdentityIndex(targetDoc, nodeIds) {
+  function resetIdentityIndex(targetDoc, nodeIds, bodyNid) {
     clearIdentityIndex();
     if (!targetDoc || !targetDoc.body) return;
     pairIdentityElements(
@@ -1049,6 +1054,16 @@ export function createViewer(options) {
       nodeIds,
       'snapshot'
     );
+    // Reserved main-body identity (quick task 261127-u5c): body-level add ops
+    // use it as their parent and body attr ops as their target. Captures older
+    // than that fix send no bodyNid and index exactly as before. Sidecar
+    // pairing stays authoritative: a non-conforming payload whose bodyNid
+    // reuses an already paired nid never re-points that nid at the body.
+    if (bodyNid !== undefined && bodyNid !== null && bodyNid !== ''
+        && !nidToNode.has(String(bodyNid))) {
+      nidToNode.set(String(bodyNid), targetDoc.body);
+      nodeToNid.set(targetDoc.body, String(bodyNid));
+    }
   }
 
   function resolveIndexedNode(nid) {

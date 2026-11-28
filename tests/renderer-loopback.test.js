@@ -369,6 +369,70 @@ test('a live DOM add in the source pane appears in the mirror document (the firs
   }
 });
 
+// Reserved body identity (quick task 261127-u5c): before the fix, elements
+// appended directly to <body> (toasts, modals, portals) and body attribute
+// changes never reached the mirror, with no stale miss and no resync.
+test('a body-level toast shows in the mirror and hides when removed; body class mirrors, body style keeps the shell style', async () => {
+  const env = setupEnv(BODY_HTML);
+  try {
+    const viewerLogger = recordingWarnLogger();
+    const ctx = wireLoopback(env, { viewerLogger });
+    ctx.capture.start();
+    await settle(env.window);
+    const iframe = viewerIframe(env);
+    await waitForStreaming(iframe);
+    const cd = glueMirror(iframe);
+    const shellStyle = cd.body.getAttribute('style');
+
+    const toast = env.document.createElement('div');
+    toast.id = 'body-toast';
+    toast.setAttribute('role', 'status');
+    toast.textContent = 'Saved';
+    env.document.body.appendChild(toast);
+    await settle(env.window);
+
+    const mirroredToast = cd.getElementById('body-toast');
+    assert.ok(mirroredToast, 'a toast appended to the live body appears in the mirror');
+    assert.equal(mirroredToast.parentNode, cd.body, 'as a direct child of the mirror body');
+    assert.equal(mirroredToast.textContent, 'Saved', 'mirrored toast content matches');
+
+    toast.remove();
+    await settle(env.window);
+    assert.equal(cd.getElementById('body-toast'), null, 'removing the toast live hides it in the mirror');
+
+    const banner = env.document.createElement('div');
+    banner.id = 'body-banner';
+    banner.textContent = 'Cookie banner';
+    env.document.body.insertBefore(banner, env.document.getElementById('source-pane'));
+    await settle(env.window);
+    assert.ok(cd.getElementById('body-banner'), 'the inserted banner appears in the mirror');
+    assert.equal(
+      cd.body.firstElementChild.id,
+      'body-banner',
+      'a banner inserted before #source-pane lands first in the mirror body'
+    );
+
+    env.document.body.classList.add('modal-open');
+    await settle(env.window);
+    assert.equal(cd.body.classList.contains('modal-open'), true, 'the body class change mirrors');
+
+    env.document.body.setAttribute('style', 'overflow: hidden;');
+    await settle(env.window);
+    assert.equal(
+      cd.body.getAttribute('style'),
+      shellStyle,
+      'a body style change never streams, so the mirror body keeps its shell style'
+    );
+
+    const staleWarns = viewerLogger.warns.filter((args) => typeof args[0] === 'string'
+      && args[0].startsWith('[Renderer] stale mutation'));
+    assert.equal(staleWarns.length, 0, 'zero stale misses');
+    assert.equal(controlStartsOf(ctx.controls).length, 0, 'zero resyncs');
+  } finally {
+    env.teardown();
+  }
+});
+
 test('a text edit in the source pane updates the mirrored node textContent', async () => {
   const env = setupEnv(BODY_HTML);
   try {
