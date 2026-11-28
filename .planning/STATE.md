@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-06-19)
 Phase: 15
 Plan: Not started
 Status: Milestone complete
-Last activity: 2026-11-28 - Completed quick task 261127-u5c: stream body-level appends via a reserved BODY_NID
+Last activity: 2026-11-28 - Completed quick task 261127-v9q: recorder + player modules
 
 **v2.0 phase order:** 12 → 13 → 14 → 15
 
@@ -180,6 +180,7 @@ None yet.
 | # | Description | Date | Commit | Directory |
 |---|-------------|------|--------|-----------|
 | 261127-u5c | Stream body-level appends and body attribute changes via a reserved BODY_NID (toasts, modals, portals were dropped) | 2026-11-28 | 2fe384a..8fd00d1 | [261127-u5c-fix-body-append-drop](./quick/261127-u5c-fix-body-append-drop/) |
+| 261127-v9q | Record and playback: viewer `loaded` event, `./recorder` (timestamped keyframe chunks, host marks) and `./player` (seek, speed, inert mirror) + Chromium end-to-end test | 2026-11-28 | 0608f9a..8110aa7 | [261127-v9q-recorder-player-modules](./quick/261127-v9q-recorder-player-modules/) |
 
 ## Deferred Items
 
