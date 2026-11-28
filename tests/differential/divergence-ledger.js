@@ -17,7 +17,7 @@
 
 import { isDeepStrictEqual } from 'node:util';
 import { JSDOM } from 'jsdom';
-import { STREAM, DIFF_OP } from '../../src/protocol/messages.js';
+import { STREAM, DIFF_OP, BODY_NID } from '../../src/protocol/messages.js';
 
 /**
  * @typedef {Object} DivergenceEntry
@@ -719,6 +719,43 @@ export const DIVERGENCES = [
         return extHasMedia && !refHasMedia;
       }
 
+      return false;
+    },
+  },
+  {
+    id: 'D28-body-nid-snapshot-key',
+    kind: 'documented-mapping',
+    description:
+      'The extracted core stamps every main-document SNAPSHOT with a bodyNid key '
+      + 'set to BODY_NID, the reserved non-numeric body identity that lives outside '
+      + 'the nid counter (so nodeIds numbering is unchanged). The reference has no '
+      + 'body identity and no such key. normalize.js adds the key to the reference '
+      + 'SNAPSHOT for comparison only when the reference lacks it and the extracted '
+      + 'value is exactly BODY_NID; any other bodyNid value stays an undeclared '
+      + 'divergence.',
+    rationale:
+      'Quick task 261127-u5c: the body is the parent anchor for body-level add ops '
+      + 'and the target of body attr ops, and viewers index the mirror body under '
+      + 'this key. Absorbing the key structurally keeps every other snapshot field '
+      + 'byte-compared; the body-level ops themselves are a separate, scenario-pinned '
+      + 'divergence.',
+    affectedMessages: [STREAM.SNAPSHOT],
+    affectedScenarios: [
+      'basic-mutations',
+      'mutation-burst',
+      'structural-ops',
+      'scroll',
+      'pause-resume',
+      'text-childlist',
+      'sanitize-divergence',
+      'snapshot-only',
+      'dialog',
+      'phase8-protocol-extensions',
+      'cssom-capture-mode',
+      'static-assets',
+      'media-playback-sync',
+    ],
+    appliesTo() {
       return false;
     },
   },

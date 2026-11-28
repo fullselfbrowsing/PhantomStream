@@ -51,7 +51,7 @@ import {
   INLINE_STYLE_MAX_BYTES,
   ASSET_DATA_URI_MAX_BYTES,
 } from '../protocol/constants.js';
-import { STREAM, CONTROL, DIFF_OP, createStreamSessionId } from '../protocol/messages.js';
+import { STREAM, CONTROL, DIFF_OP, BODY_NID, createStreamSessionId } from '../protocol/messages.js';
 
 // RELAY_PER_MESSAGE_LIMIT_BYTES is the relay's hard per-message cap;
 // SNAPSHOT_BUDGET_BYTES is the 80% truncation budget derived from it
@@ -811,6 +811,22 @@ export function createCapture(config) {
     if (!nid) return null;
     if (nidToElement.get(nid) !== element) return null;
     return nid;
+  }
+
+  // Resolve the nid a childList add op uses as its parent, or an attributes
+  // op uses as its target (quick task 261127-u5c). The MAIN document <body>
+  // never receives a counter nid (the snapshot sidecar starts below it), so
+  // it resolves to the reserved BODY_NID; every other node resolves exactly
+  // as getTrackedNodeId does. Main document only: same-origin frame bodies
+  // are different elements that already carry counter nids from
+  // serializeFrameDocument. The body is deliberately kept out of
+  // elementToNid/nidToElement, so getNodeId, rm ops, subtree requests, and
+  // shadow hosts never see it. Used only for the add-op parent and the
+  // attr-op target: text ops keep getTrackedNodeId because a text op applies
+  // as textContent = text and would flatten the whole mirror body.
+  function mutationTargetNid(target) {
+    if (target && target === document.body) return BODY_NID;
+    return getTrackedNodeId(target);
   }
 
   function clearNodeMirror() {
@@ -4010,6 +4026,7 @@ export function createCapture(config) {
     var budgetInput = {
       html: html,
       nodeIds: nodeIds,
+      bodyNid: BODY_NID,
       truncated: truncated,
       missingDescendants: missingDescendants,
       stylesheets: stylesheets,
@@ -4051,6 +4068,7 @@ export function createCapture(config) {
     var snapshotPayload = {
       html: html,
       nodeIds: nodeIds,
+      bodyNid: BODY_NID,
       shadowRoots: shadowRoots,
       frames: frames,
       truncated: truncated,
@@ -4424,7 +4442,7 @@ export function createCapture(config) {
             if (wireDroppedWithAncestors(added.parentElement)) continue;
             if (blockedWithAncestors(added.parentElement)) continue;
 
-            var parentNid = getTrackedNodeId(m.target);
+            var parentNid = mutationTargetNid(m.target);
             if (!parentNid) continue; // Parent not tracked
 
             var addedPayload = processAddedNode(added);
@@ -4519,8 +4537,13 @@ export function createCapture(config) {
             && (attrNameLower === 'href' || attrNameLower === 'media' || attrNameLower === 'disabled')) {
           markStyleOwnerDirty(m.target, 'link-attr-mutated');
         }
-        var targetNid = getTrackedNodeId(m.target);
+        var targetNid = mutationTargetNid(m.target);
         if (!targetNid) continue;
+        // The snapshot's computed shell bodyStyle owns the mirror body's style
+        // attribute (serializeShellAttributes already excludes style), so a
+        // raw style op on the body would overwrite it with the page's inline
+        // declarations only. Body style changes are never streamed.
+        if (targetNid === BODY_NID && attrNameLower === 'style') continue;
 
         if (attrTargetTag === 'iframe' && attrNameLower === 'src') {
           registerFrameLoadListener(m.target, targetNid);
@@ -5317,6 +5340,7 @@ export function createCapture(config) {
     if (!streaming) return null;
     if (!element || element.nodeType !== Node.ELEMENT_NODE) return null;
     if (element.isConnected === false && !getMutationFrameRecord(element)) return null;
+    // document.body deliberately resolves to null: BODY_NID is a structural anchor for body-level diffs, not an addressable element.
     return getTrackedNodeId(element);
   }
 
