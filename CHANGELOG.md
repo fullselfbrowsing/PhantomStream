@@ -2,6 +2,12 @@
 
 All notable changes to `@full-self-browsing/phantom-stream` are documented here. The project follows semantic versioning.
 
+## Unreleased
+
+### Fixed
+
+- **Stream elements added directly to `<body>` and changes to `<body>` attributes.** Toasts, modals, and portals that a page appends straight under `<body>` after the snapshot, and attribute changes on `<body>` itself such as a `modal-open` class, were dropped silently with no diff, no stale miss, and no resync, because `<body>` never received a node id. Capture now addresses the main document body with a reserved identity, `BODY_NID`, carried on every snapshot as `bodyNid`, and the viewer indexes its mirror `<body>` under it, so these additions, their removal, and body attribute changes reach the mirror. The body `style` attribute stays on the snapshot shell style and is never streamed. Bare text directly under `<body>` and same origin frames are unchanged. Viewers older than this fix treat the new body level operations as stale misses and recover through the existing resync path. Hosts that put their own UI directly under `<body>` should exclude it with `skipElement`, as the viewer already requires.
+
 ## 0.2.1 — 2026-06-22
 
 Security hardening of the media gate introduced in 0.2.0. This is also the first npm release to carry the 0.2.0 Asset and Media Streaming work, so installing 0.2.1 brings both the media features and these fixes. No API changes, fully backward compatible.

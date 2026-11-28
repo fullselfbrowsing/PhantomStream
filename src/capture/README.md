@@ -100,6 +100,22 @@ const nid = capture.getNodeId(element);
 non-elements, and disconnected elements. It is the capture-side bridge for
 semantic addressing; it exposes identity only, never mirrored content.
 
+The main document `<body>` itself never enters the `nodeIds` sidecar (the
+serializer starts below it), so capture addresses it with the reserved
+`BODY_NID` from the protocol module. Every main snapshot carries `bodyNid`
+set to `BODY_NID`, a non-numeric value outside the nid counter, so `nodeIds`
+numbering is unchanged. Elements appended or inserted directly under
+`<body>` (toasts, modals, portals) stream as add ops with
+`parentNid: BODY_NID`, with `beforeNid` resolved exactly as for any other
+parent, and `<body>` attribute changes stream as attr ops on `BODY_NID`
+except `style`: the snapshot's computed shell `bodyStyle` owns the mirror
+body's style. Bare text directly under `<body>` still drops, because a text
+op applies as `textContent =` and would flatten the whole mirror body.
+`BODY_NID` is a structural anchor, not an addressable element:
+`getNodeId(document.body)` stays `null`, and a subtree request for it is
+answered content-free as `untracked`. Same-origin frame documents are
+unchanged and keep their counter `htmlNid`/`bodyNid`.
+
 ## Phase 8 fidelity surfaces
 
 Open shadow roots, same-origin iframes, live form values, late-added computed
@@ -294,6 +310,22 @@ divergence, so it lives here rather than in the differential ledger):
   snapshots and add ops. The observed page is no longer mutated for
   framework identity, page-owned `data-fsb-nid` remains page data, and
   `getNodeId(element) -> string|null` is the public live-element lookup.
+- **E5 (quick task 261127-u5c, fidelity fix)** — body-level mutations: the
+  reference resolves add-op parents and attr targets through dataset nid
+  reads, and `<body>` never carries one, so elements appended directly to
+  the body (toasts, modals, portals) and attribute changes on the body were
+  dropped with no op, no stale miss, and no resync. Capture now addresses
+  the main body as the reserved `BODY_NID` (see "Node identity and semantic
+  addressing" above): direct body children emit add ops with
+  `parentNid: BODY_NID` (beforeNid resolution unchanged), and body attribute
+  changes emit attr ops on `BODY_NID` except `style`. Bare body text keeps
+  the drop, and frames are unchanged. Host UI placed directly under the body
+  now streams too, so same-page hosts exclude it with `skipElement`, exactly
+  as the viewer root already requires. Ledgered as **D28** in
+  `tests/differential/divergence-ledger.js`: `D28-body-level-mutations`
+  (mismatch, pinned by the `body-level-mutations` oracle scenario) and
+  `D28-body-nid-snapshot-key` (documented mapping for the new snapshot key),
+  and covered end-to-end in `tests/renderer-loopback.test.js`.
 
 ## Environment
 

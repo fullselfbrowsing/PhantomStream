@@ -108,6 +108,9 @@ matched to the page's paint cadence. `processMutationBatch` converts records to 
 | `style-source` | `action`, `sourceId`, `scope`, `source` | upsert, replace, or remove a scoped CSSOM source |
 
 Mutations on untracked nodes (no nid) and on the host's own overlay are skipped.
+The main `<body>` is addressed by the reserved `BODY_NID`, so direct body children and
+body attribute changes other than `style` stream, while bare text directly under the
+body still drops.
 Open shadow roots and same-origin frame documents are observed explicitly, so
 their mutations do not depend on `document.body` observer reachability.
 Newly added subtrees carry curated computed styles in add-op HTML, collected in

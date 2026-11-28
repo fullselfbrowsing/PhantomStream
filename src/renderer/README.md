@@ -122,7 +122,10 @@ streaming.
 - `clearHighlight()` — remove the local semantic highlight. Idempotent.
 - `requestSubtree(nid, options?)` — ask capture for one missing or truncated
   subtree. Returns a generated request id when the nid is current and no
-  request for that nid is already in flight, otherwise `null`. Requests carry
+  request for that nid is already in flight, otherwise `null`. The reserved
+  `BODY_NID` always returns `null`: the body is a structural anchor, not a
+  recoverable subtree (hosts call capture `stop()` then `start()` for a full
+  refresh). Requests carry
   the active `streamSessionId`/`snapshotId`; stale, miss, and mismatched
   `STREAM.SUBTREE_RESPONSE` frames are ignored softly and clear only their
   matching latch.
@@ -134,6 +137,15 @@ snapshot's `nodeIds` sidecar after post-parse sanitization. Add ops extend
 the index from their own `nodeIds` sidecars, and remove ops delete the removed
 subtree before it leaves the mirror. A paired `WeakMap<Node, nid>` is kept
 only for internal cleanup; neither map is exposed to hosts.
+
+When a snapshot carries `bodyNid` (the reserved `BODY_NID`, stamped by
+captures since quick task 261127-u5c), the mirror `<body>` is indexed under
+it after sidecar pairing, unless that nid is already paired, so body-level
+add ops (`parentNid: BODY_NID`) and body attr ops resolve like any other
+nid. Sidecar pairing stays authoritative for a non-conforming payload that
+reuses a paired nid. Payloads without `bodyNid` index exactly as before; a
+body-level op against them soft-fails as a stale miss and recovers through
+the normal resync path.
 
 Diff application receives identity hooks from `createViewer`. `diff.js` does
 not own an identity selector fallback, and normal nid-addressed ops do not use
@@ -323,7 +335,7 @@ are pinned end-to-end by `tests/renderer-loopback.test.js`.
 ## Divergence ledger
 
 Phase 1 discipline: every intentional departure from the reference viewer is
-explicit, never accidental. Entries R1-R12; "drop" means FSB dashboard
+explicit, never accidental. Entries R1-R13; "drop" means FSB dashboard
 chrome removed, "divergence" means changed behavior, "reconstruction" means
 parity values rebuilt from documentation because the source asset is not
 vendored.
@@ -386,6 +398,17 @@ vendored.
   un-hide). Relatedly, the viewer stays `streaming` across re-snapshots
   (reference parity): mutations carrying the new identity apply without
   waiting for a new load event.
+- **R13 — The mirror `<body>` is indexed under the snapshot `bodyNid`.** The
+  reference viewer's mirror body never carried a nid, so body-level ops had
+  nothing to resolve against (and the reference capture never sent them).
+  The viewer now indexes the mirror body under the snapshot's reserved
+  `bodyNid` after sidecar pairing, never shadowing a paired nid, so direct
+  body children (toasts, modals, portals) and body attribute changes apply;
+  `requestSubtree(BODY_NID)` returns `null`. Snapshots without `bodyNid`
+  index exactly as before. Because body-level additions now stream, a
+  same-page host that mounts UI directly under `<body>` must exclude it with
+  the recursion guard predicate above (quick task 261127-u5c; capture README
+  E5; differential ledger D28).
 
 ## Phase 3 security behavior
 
