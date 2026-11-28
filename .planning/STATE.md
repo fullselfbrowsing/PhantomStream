@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-06-19)
 Phase: 15
 Plan: Not started
 Status: Milestone complete
-Last activity: 2026-06-21
+Last activity: 2026-11-28 - Completed quick task 261127-u5c: stream body-level appends via a reserved BODY_NID
 
 **v2.0 phase order:** 12 → 13 → 14 → 15
 
@@ -174,6 +174,12 @@ None yet.
 - [Milestone v2.1]: Baseline-fairness protocol details and the semantic-fidelity metric definition need a dedicated research pass before harness implementation (carried forward from v1.0).
 - [Phase 11]: RESOLVED 2026-06-16 — FSB swap-in verified in the FSB repo against `@full-self-browsing/phantom-stream@0.1.0`; API frozen at 1.0. No in-repo plans (FSB code stays in the FSB repo).
 - [Phase 10]: RESOLVED 2026-06-16 — `@full-self-browsing/phantom-stream@0.1.0` published to npm (public) under the existing `@full-self-browsing` org and confirmed installable.
+
+### Quick Tasks Completed
+
+| # | Description | Date | Commit | Directory |
+|---|-------------|------|--------|-----------|
+| 261127-u5c | Stream body-level appends and body attribute changes via a reserved BODY_NID (toasts, modals, portals were dropped) | 2026-11-28 | 2fe384a..8fd00d1 | [261127-u5c-fix-body-append-drop](./quick/261127-u5c-fix-body-append-drop/) |
 
 ## Deferred Items
 
