@@ -12,6 +12,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { BODY_NID } from '../src/protocol/messages.js';
+import { SNAPSHOT_BUDGET_FRACTION } from '../src/protocol/constants.js';
 
 const MODULE = readFileSync('src/capture/index.js', 'utf8');
 const INJECT = readFileSync('src/adapters/playwright-inject.js', 'utf8');
@@ -153,4 +154,48 @@ test('inject bundle mirrors CSSOM style-source dedupe (quick task 261202-jwf Fix
       `inject bundle calls ${call} exactly at its definition, start() and sendCssomFreshSnapshot()`
     );
   }
+});
+
+// Quick task 261202-jwf Fix 2: createCapture({ messageLimitBytes,
+// snapshotBudgetBytes }) sizes every budget pass per instance. The module
+// constants stay imported as the DEFAULTS, but no budget comparison may read
+// them directly any more, or a local recorder's larger budget would be
+// silently ignored on that path (in the module or only in the bundle).
+const BUDGET_OPTIONS_REQUIRED = [
+  'function positiveFiniteOption(value)',
+  'Math.floor(messageLimitBytes * SNAPSHOT_BUDGET_FRACTION)',
+  'snapshotBudgetBytes = Math.min(snapshotBudgetBytes, messageLimitBytes)',
+];
+
+const MODULE_CONSTANT_COMPARISON = /[<>]=?\s*(?:SNAPSHOT_BUDGET_BYTES|RELAY_PER_MESSAGE_LIMIT_BYTES)\b/;
+
+test('inject bundle mirrors the per-instance budget options (quick task 261202-jwf Fix 2)', () => {
+  for (const needle of BUDGET_OPTIONS_REQUIRED) {
+    assert.ok(
+      MODULE.includes(needle),
+      `module src/capture/index.js must contain: ${needle}`
+    );
+    assert.ok(
+      INJECT.includes(needle),
+      `inject bundle src/adapters/playwright-inject.js must mirror: ${needle}`
+    );
+  }
+
+  // The bundle inlines protocol constants, so the fraction must match.
+  const inlineFraction = 'var SNAPSHOT_BUDGET_FRACTION = ' + SNAPSHOT_BUDGET_FRACTION + ';';
+  assert.ok(
+    INJECT.includes(inlineFraction),
+    `inject bundle must inline the protocol value: ${inlineFraction}`
+  );
+
+  assert.equal(
+    MODULE_CONSTANT_COMPARISON.test(MODULE_CODE),
+    false,
+    'module budget passes compare against snapshotBudgetBytes / messageLimitBytes, never the module constants'
+  );
+  assert.equal(
+    MODULE_CONSTANT_COMPARISON.test(INJECT_CODE),
+    false,
+    'inject bundle budget passes compare against snapshotBudgetBytes / messageLimitBytes, never the module constants'
+  );
 });

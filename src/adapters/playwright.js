@@ -50,13 +50,28 @@ function buildPlaywrightInjectSource(options) {
   );
 }
 
+// Only JSON-safe, supported capture options reach the injected artifact:
+// styleMode (first, when 'cssom'), then the quick task 261202-jwf budget
+// options when each is a positive finite number. Anything else is dropped,
+// so the defaults stay {}.
 function normalizeCaptureOptions(options) {
   var opts = options || {};
   var captureOptions = opts.captureOptions || {};
+  var normalized = {};
   if (captureOptions && captureOptions.styleMode === 'cssom') {
-    return { styleMode: 'cssom' };
+    normalized.styleMode = 'cssom';
   }
-  return {};
+  if (isPositiveFiniteNumber(captureOptions && captureOptions.messageLimitBytes)) {
+    normalized.messageLimitBytes = captureOptions.messageLimitBytes;
+  }
+  if (isPositiveFiniteNumber(captureOptions && captureOptions.snapshotBudgetBytes)) {
+    normalized.snapshotBudgetBytes = captureOptions.snapshotBudgetBytes;
+  }
+  return normalized;
+}
+
+function isPositiveFiniteNumber(value) {
+  return typeof value === 'number' && isFinite(value) && value > 0;
 }
 
 /**

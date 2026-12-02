@@ -42,6 +42,7 @@
 import {
   RELAY_PER_MESSAGE_LIMIT_BYTES,
   SNAPSHOT_BUDGET_BYTES,
+  SNAPSHOT_BUDGET_FRACTION,
   TRUNCATION_VIEWPORT_MULTIPLIER,
   SCROLL_THROTTLE_MS,
   MEDIA_SYNC_THROTTLE_MS,
@@ -57,7 +58,12 @@ import { STREAM, CONTROL, DIFF_OP, BODY_NID, createStreamSessionId } from '../pr
 // SNAPSHOT_BUDGET_BYTES is the 80% truncation budget derived from it
 // (replaces the reference's inline Math.floor(limit * 0.8) computation).
 // Both are imported, never redefined, so capture and relay stay in sync.
+// They are the DEFAULTS: createCapture's messageLimitBytes and
+// snapshotBudgetBytes options override them per instance for local recorders
+// that never pass through a relay (quick task 261202-jwf), and every budget
+// pass compares against those instance values.
 void RELAY_PER_MESSAGE_LIMIT_BYTES;
+void SNAPSHOT_BUDGET_BYTES;
 
 // Cadence of the CSSOM full style re-collect safety net, in ms (quick task
 // 261202-jwf, D 1.2). The per-flush reconcile skips a scope whose cheap
@@ -540,6 +546,23 @@ function defaultMaskText(text) {
  *   raw URL). Stricter than maskTextFn: a thrown text mask falls back to the
  *   asterisk default, but a thrown URL redactor blocks (a half-redacted URL
  *   that the viewer then fetches is worse than no URL).
+ * @property {number} [messageLimitBytes]
+ *   Optional (quick task 261202-jwf), default RELAY_PER_MESSAGE_LIMIT_BYTES
+ *   (1 MiB). The largest wire message this capture emits, in UTF-8 bytes of
+ *   the JSON payload: it governs the snapshot hard reset, single mutation
+ *   diffs, mutation chunking and subtree responses. Only a positive finite
+ *   number is accepted; any other value falls back to the default. Relay
+ *   users keep the default, because the relay drops messages over 1 MiB;
+ *   local recorders that never pass through a relay (FSB records with 8 MiB)
+ *   may raise it.
+ * @property {number} [snapshotBudgetBytes]
+ *   Optional (quick task 261202-jwf), default
+ *   floor(messageLimitBytes * SNAPSHOT_BUDGET_FRACTION). The budget the
+ *   snapshot truncation passes and sidecar pruning aim for, in UTF-8 wire
+ *   bytes. Only a positive finite number is accepted; any other value falls
+ *   back to the default. Clamped to at most messageLimitBytes. Relay users
+ *   keep the default; local recorders may raise it (FSB records with 4 MiB)
+ *   so large pages keep every stylesheet.
  */
 
 /**
@@ -587,6 +610,19 @@ export function createCapture(config) {
   var fetchStylesheet = typeof cfg.fetchStylesheet === 'function'
     ? cfg.fetchStylesheet
     : null;
+
+  // Per-instance budgets (quick task 261202-jwf, D 2.1). Only positive finite
+  // numbers are accepted; anything else falls back to the relay-sized
+  // defaults, so with no options the wire is unchanged. The snapshot budget
+  // never exceeds the message limit, or the hard reset in
+  // fitSnapshotPayloadForBudget would empty an over-budget snapshot instead
+  // of pruning it.
+  function positiveFiniteOption(value) {
+    return typeof value === 'number' && isFinite(value) && value > 0 ? value : null;
+  }
+  var messageLimitBytes = positiveFiniteOption(cfg.messageLimitBytes) || RELAY_PER_MESSAGE_LIMIT_BYTES;
+  var snapshotBudgetBytes = positiveFiniteOption(cfg.snapshotBudgetBytes) || Math.floor(messageLimitBytes * SNAPSHOT_BUDGET_FRACTION);
+  snapshotBudgetBytes = Math.min(snapshotBudgetBytes, messageLimitBytes);
 
   // SEC-03 privacy-masking config (plan 03-03, rrweb-compatible vocabulary
   // per 03-RESEARCH Pattern 5). Every option defaults OFF: with no masking
@@ -3020,7 +3056,7 @@ export function createCapture(config) {
       }));
     }
 
-    while (currentWireLength() > SNAPSHOT_BUDGET_BYTES && (keptShadowRoots.length || keptFrames.length)) {
+    while (currentWireLength() > snapshotBudgetBytes && (keptShadowRoots.length || keptFrames.length)) {
       var largestKind = '';
       var largestIndex = -1;
       var largestLength = -1;
@@ -3101,49 +3137,49 @@ export function createCapture(config) {
       next.media = next.media.slice();
     }
 
-    while (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && next.inlineStyles.length) {
+    while (wireByteLength(next) > snapshotBudgetBytes && next.inlineStyles.length) {
       next.inlineStyles.pop();
       markSnapshotPayloadTruncated(next);
     }
-    while (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && next.stylesheets.length) {
+    while (wireByteLength(next) > snapshotBudgetBytes && next.stylesheets.length) {
       next.stylesheets.pop();
       markSnapshotPayloadTruncated(next);
     }
     // A single large CSSOM source can dominate the payload; shed sources before
     // dropping DOM structure so an oversized stylesheet cannot blow the cap.
-    while (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && Array.isArray(next.styleSources) && next.styleSources.length) {
+    while (wireByteLength(next) > snapshotBudgetBytes && Array.isArray(next.styleSources) && next.styleSources.length) {
       next.styleSources.pop();
       markSnapshotPayloadTruncated(next);
     }
 
-    if (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && next.htmlStyle) {
+    if (wireByteLength(next) > snapshotBudgetBytes && next.htmlStyle) {
       next.htmlStyle = '';
       markSnapshotPayloadTruncated(next);
     }
-    if (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && next.bodyStyle) {
+    if (wireByteLength(next) > snapshotBudgetBytes && next.bodyStyle) {
       next.bodyStyle = '';
       markSnapshotPayloadTruncated(next);
     }
-    if (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && Object.keys(next.htmlAttrs).length) {
+    if (wireByteLength(next) > snapshotBudgetBytes && Object.keys(next.htmlAttrs).length) {
       next.htmlAttrs = {};
       markSnapshotPayloadTruncated(next);
     }
-    if (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && Object.keys(next.bodyAttrs).length) {
+    if (wireByteLength(next) > snapshotBudgetBytes && Object.keys(next.bodyAttrs).length) {
       next.bodyAttrs = {};
       markSnapshotPayloadTruncated(next);
     }
-    if (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && next.title) {
+    if (wireByteLength(next) > snapshotBudgetBytes && next.title) {
       next.title = '';
       markSnapshotPayloadTruncated(next);
     }
-    if (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && next.url) {
+    if (wireByteLength(next) > snapshotBudgetBytes && next.url) {
       next.url = '';
       markSnapshotPayloadTruncated(next);
     }
 
-    if (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && clone && cloneToNid) {
+    if (wireByteLength(next) > snapshotBudgetBytes && clone && cloneToNid) {
       var cloneEls = cloneElementsWithNodeIds(clone, cloneToNid);
-      for (var i = cloneEls.length - 1; i >= 0 && wireByteLength(next) > SNAPSHOT_BUDGET_BYTES; i--) {
+      for (var i = cloneEls.length - 1; i >= 0 && wireByteLength(next) > snapshotBudgetBytes; i--) {
         var nid = cloneToNid.get(cloneEls[i]);
         if (markCloneNidTruncated(clone, cloneToNid, nid, truncatedNodeIds)) {
           next.html = clone.innerHTML || '';
@@ -3162,7 +3198,7 @@ export function createCapture(config) {
       }
     }
 
-    if (wireByteLength(next) > RELAY_PER_MESSAGE_LIMIT_BYTES) {
+    if (wireByteLength(next) > messageLimitBytes) {
       next.html = '';
       next.nodeIds = [];
       next.shadowRoots = [];
@@ -4201,10 +4237,11 @@ export function createCapture(config) {
       }
     } catch (e) { /* TreeWalker unavailable in this realm; truncation falls back to no-op */ }
 
-    // SNAPSHOT_BUDGET_BYTES is the imported 80%-of-relay-cap budget. Compare
-    // UTF-8 wire bytes, not UTF-16 code units, so non-ASCII snapshots respect
-    // the relay's byte cap.
-    if (wireByteLength(html) > SNAPSHOT_BUDGET_BYTES) {
+    // snapshotBudgetBytes is this instance's snapshot budget: by default the
+    // imported 80%-of-relay-cap SNAPSHOT_BUDGET_BYTES, or the host's
+    // snapshotBudgetBytes option (quick task 261202-jwf). Compare UTF-8 wire
+    // bytes, not UTF-16 code units, so non-ASCII snapshots respect the byte cap.
+    if (wireByteLength(html) > snapshotBudgetBytes) {
       truncated = true;
       var viewportCutoff = window.innerHeight * TRUNCATION_VIEWPORT_MULTIPLIER;
 
@@ -4231,9 +4268,9 @@ export function createCapture(config) {
       // elements in document order and drops complete subtrees until under
       // cap. Only complete subtrees are removed -- never a mid-element cut.
       html = clone.innerHTML;
-      if (wireByteLength(html) > SNAPSHOT_BUDGET_BYTES) {
+      if (wireByteLength(html) > snapshotBudgetBytes) {
         var cloneEls2 = cloneElementsWithNodeIds(clone, cloneToNid);
-        for (var u = cloneEls2.length - 1; u >= 0 && wireByteLength(clone.innerHTML) > SNAPSHOT_BUDGET_BYTES; u--) {
+        for (var u = cloneEls2.length - 1; u >= 0 && wireByteLength(clone.innerHTML) > snapshotBudgetBytes; u--) {
           var placeholder2 = replaceWithTruncatedPlaceholder(cloneEls2[u], cloneToNid);
           if (placeholder2) {
             var placeholderNid2 = cloneToNid.get(placeholder2);
@@ -4573,7 +4610,7 @@ export function createCapture(config) {
       streamSessionId: streamSessionId || '',
       snapshotId: currentSnapshotId || 0
     }, result);
-    if (response.status === 'ok' && wireByteLength(response) > RELAY_PER_MESSAGE_LIMIT_BYTES) {
+    if (response.status === 'ok' && wireByteLength(response) > messageLimitBytes) {
       response = Object.assign({
         requestId: request && request.requestId != null ? String(request.requestId) : '',
         nid: request && request.nid != null ? String(request.nid) : '',
@@ -4964,13 +5001,13 @@ export function createCapture(config) {
 
   function boundMutationDiffForBudget(diff, options) {
     if (!diff) return null;
-    if (wireByteLength(mutationPayloadForBudget([diff], options)) <= RELAY_PER_MESSAGE_LIMIT_BYTES) return diff;
+    if (wireByteLength(mutationPayloadForBudget([diff], options)) <= messageLimitBytes) return diff;
     var bounded = null;
     if (diff.op === DIFF_OP.ADD) bounded = boundedAddPlaceholder(diff);
     if (diff.op === DIFF_OP.FRAME) bounded = boundedFramePlaceholder(diff);
     if (diff.op === DIFF_OP.SHADOW_ROOT) bounded = boundedShadowRootPlaceholder(diff);
     if (!bounded) return null;
-    return wireByteLength(mutationPayloadForBudget([bounded], options)) <= RELAY_PER_MESSAGE_LIMIT_BYTES
+    return wireByteLength(mutationPayloadForBudget([bounded], options)) <= messageLimitBytes
       ? bounded
       : null;
   }
@@ -4989,14 +5026,14 @@ export function createCapture(config) {
         continue;
       }
       var singlePayload = mutationPayloadForBudget([diff], options);
-      if (wireByteLength(singlePayload) > RELAY_PER_MESSAGE_LIMIT_BYTES) {
+      if (wireByteLength(singlePayload) > messageLimitBytes) {
         logger.warn('[DOM Stream] mutation diff dropped over budget', {
           op: diff && diff.op ? diff.op : ''
         });
         continue;
       }
       var nextChunk = chunk.concat([diff]);
-      if (chunk.length && wireByteLength(mutationPayloadForBudget(nextChunk, options)) > RELAY_PER_MESSAGE_LIMIT_BYTES) {
+      if (chunk.length && wireByteLength(mutationPayloadForBudget(nextChunk, options)) > messageLimitBytes) {
         safeSend(STREAM.MUTATIONS, mutationPayloadForBudget(chunk, options));
         chunk = [diff];
       } else {
