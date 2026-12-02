@@ -11,7 +11,7 @@ import { readFileSync } from 'node:fs';
 import { JSDOM, VirtualConsole } from 'jsdom';
 import { createCapture } from '../src/capture/index.js';
 import { createViewer } from '../src/renderer/index.js';
-import { STREAM } from '../src/protocol/messages.js';
+import { STREAM, CONTROL, DIFF_OP, BODY_NID } from '../src/protocol/messages.js';
 
 const AUDITED_GLOBALS = [
   'window', 'document', 'Node', 'NodeFilter', 'MutationObserver',
@@ -284,4 +284,164 @@ test('semantic addressing does not expand renderer remote-control dispatch behav
     false,
     'no renderer DOM listener may forward input over the wire (affordances are local-only)'
   );
+});
+
+// Reserved body identity (quick task 261127-u5c): snapshots carry
+// bodyNid === BODY_NID, and the viewer indexes the mirror <body> under it so
+// body-level add ops (toasts, modals, portals) and body attr ops resolve.
+
+function recordingLogger() {
+  const warns = [];
+  const errors = [];
+  return {
+    warns,
+    errors,
+    info() {},
+    warn(...args) { warns.push(args); },
+    error(...args) { errors.push(args); },
+  };
+}
+
+function staleMutationWarns(logger) {
+  return logger.warns.filter((args) => typeof args[0] === 'string'
+    && args[0].startsWith('[Renderer] stale mutation'));
+}
+
+function emitMutations(transport, payload, mutations) {
+  transport.emit(STREAM.MUTATIONS, {
+    mutations,
+    streamSessionId: payload.streamSessionId,
+    snapshotId: payload.snapshotId,
+  });
+}
+
+test('viewer indexes the mirror body under the snapshot bodyNid and applies body-level ops', () => {
+  const env = setupViewerEnv();
+  try {
+    const transport = createRecordingTransport();
+    const logger = recordingLogger();
+    env.viewer = createViewer({
+      container: env.container,
+      transport,
+      logger,
+    });
+
+    const payload = semanticSnapshotPayload({ bodyNid: BODY_NID });
+    transport.emit(STREAM.SNAPSHOT, payload);
+    const iframe = env.document.querySelector('iframe');
+    writeViewerSrcdoc(env, iframe);
+    const cd = iframe.contentDocument;
+
+    const resolvedBody = env.viewer.resolveNode(BODY_NID);
+    assert.ok(resolvedBody, 'the mirror body resolves under the snapshot bodyNid');
+    assert.equal(resolvedBody.exists, true);
+    assert.equal(resolvedBody.nid, BODY_NID);
+
+    assert.equal(
+      env.viewer.requestSubtree(BODY_NID),
+      null,
+      'the body is a structural anchor, not a recoverable subtree'
+    );
+    assert.equal(
+      transport.sent.some((msg) => msg.type === CONTROL.SUBTREE_REQUEST),
+      false,
+      'no subtree request is sent for BODY_NID'
+    );
+
+    emitMutations(transport, payload, [{
+      op: DIFF_OP.ADD,
+      parentNid: BODY_NID,
+      beforeNid: null,
+      html: '<div id="toast">Saved</div>',
+      nodeIds: ['90'],
+    }]);
+    const toast = cd.getElementById('toast');
+    assert.ok(toast, 'a body-level add op lands in the mirror');
+    assert.equal(cd.body.lastElementChild, toast, 'appended as the last mirror body child');
+    assert.ok(env.viewer.resolveNode('90'), 'the added toast is indexed under its sidecar nid');
+
+    emitMutations(transport, payload, [{
+      op: DIFF_OP.ATTR,
+      nid: BODY_NID,
+      attr: 'class',
+      val: 'modal-open',
+    }]);
+    assert.equal(cd.body.getAttribute('class'), 'modal-open', 'a body attr op updates the mirror body');
+
+    emitMutations(transport, payload, [{ op: DIFF_OP.REMOVE, nid: '90' }]);
+    assert.equal(cd.getElementById('toast'), null, 'removing the toast hides it in the mirror');
+    assert.equal(env.viewer.resolveNode('90'), null, 'the removed toast leaves the index');
+
+    assert.equal(staleMutationWarns(logger).length, 0, 'no stale misses for body-level ops');
+    assert.equal(logger.errors.length, 0, 'no renderer errors');
+  } finally {
+    env.teardown();
+  }
+});
+
+test('viewer tolerates snapshots without bodyNid and never lets bodyNid shadow a paired nid', () => {
+  const env = setupViewerEnv();
+  try {
+    const transport = createRecordingTransport();
+    const logger = recordingLogger();
+    env.viewer = createViewer({
+      container: env.container,
+      transport,
+      logger,
+    });
+
+    // Older capture: no bodyNid on the payload.
+    const legacy = semanticSnapshotPayload();
+    assert.equal(Object.prototype.hasOwnProperty.call(legacy, 'bodyNid'), false);
+    transport.emit(STREAM.SNAPSHOT, legacy);
+    const iframe = env.document.querySelector('iframe');
+    writeViewerSrcdoc(env, iframe);
+    let cd = iframe.contentDocument;
+
+    assert.ok(env.viewer.resolveNode('2'), 'sidecar nids index exactly as before');
+    assert.equal(env.viewer.resolveNode(BODY_NID), null, 'no body identity without bodyNid');
+
+    const bodyBefore = cd.body.innerHTML;
+    assert.doesNotThrow(() => {
+      emitMutations(transport, legacy, [{
+        op: DIFF_OP.ADD,
+        parentNid: BODY_NID,
+        beforeNid: null,
+        html: '<div id="toast">Saved</div>',
+        nodeIds: ['90'],
+      }]);
+    }, 'a body-level op never throws on an older snapshot');
+    assert.equal(cd.body.innerHTML, bodyBefore, 'the mirror is left unchanged');
+    assert.equal(logger.errors.length, 0, 'no renderer errors');
+    assert.equal(staleMutationWarns(logger).length, 1, 'the op soft-fails as one stale miss');
+
+    // Non-conforming payload: bodyNid reuses the nid already paired to <main>.
+    const collision = semanticSnapshotPayload({
+      bodyNid: '1',
+      nodeIds: ['1', '2'],
+      snapshotId: 314,
+    });
+    transport.emit(STREAM.SNAPSHOT, collision);
+    writeViewerSrcdoc(env, iframe);
+    cd = iframe.contentDocument;
+
+    emitMutations(transport, collision, [{
+      op: DIFF_OP.ATTR,
+      nid: '1',
+      attr: 'class',
+      val: 'collision',
+    }]);
+    assert.equal(
+      cd.querySelector('main').getAttribute('class'),
+      'collision',
+      'sidecar pairing stays authoritative for nid 1'
+    );
+    assert.notEqual(
+      cd.body.getAttribute('class'),
+      'collision',
+      'the body never shadows a paired nid'
+    );
+  } finally {
+    env.teardown();
+  }
 });

@@ -6,7 +6,7 @@
 
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
-import { STREAM, DIFF_OP } from '../../src/protocol/messages.js';
+import { STREAM, DIFF_OP, BODY_NID } from '../../src/protocol/messages.js';
 import { ledgerCovers } from './divergence-ledger.js';
 
 const FRAMEWORK_IDENTITY_ATTR = 'data-fsb-nid';
@@ -181,6 +181,22 @@ function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
+/**
+ * Ledger D28-body-nid-snapshot-key (documented-mapping, quick task
+ * 261127-u5c): the extracted core stamps every main-document SNAPSHOT with
+ * the reserved body identity, and the reference has no body identity at all.
+ * Adds the key to the reference payload for comparison only when the
+ * reference lacks it and the extracted value is exactly BODY_NID; any other
+ * extracted bodyNid value stays an undeclared divergence. SNAPSHOT-only:
+ * add-op parentNid values are never rewritten here.
+ */
+function normalizeReservedBodyNidPair(refPayload, otherPayload) {
+  if (!refPayload || !otherPayload) return [refPayload, otherPayload];
+  if (hasOwn(refPayload, 'bodyNid')) return [refPayload, otherPayload];
+  if (otherPayload.bodyNid !== BODY_NID) return [refPayload, otherPayload];
+  return [Object.assign({}, refPayload, { bodyNid: BODY_NID }), otherPayload];
+}
+
 function normalizeEmptyPhase8SidecarsPair(refPayload, otherPayload) {
   if (!refPayload || !otherPayload) return [refPayload, otherPayload];
 
@@ -228,9 +244,13 @@ function normalizeIdentitySidecarMessagePair(refMsg, otherMsg) {
     return [refMsg, otherMsg];
   }
   if (refMsg.type === STREAM.SNAPSHOT) {
-    const [refPayload, otherPayload] = normalizeIdentitySidecarPayloadPair(
+    const [sidecarRefPayload, sidecarOtherPayload] = normalizeIdentitySidecarPayloadPair(
       refMsg.payload,
       otherMsg.payload
+    );
+    const [refPayload, otherPayload] = normalizeReservedBodyNidPair(
+      sidecarRefPayload,
+      sidecarOtherPayload
     );
     if (refPayload === refMsg.payload && otherPayload === otherMsg.payload) {
       return [refMsg, otherMsg];

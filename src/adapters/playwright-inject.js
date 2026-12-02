@@ -8,6 +8,7 @@
 
   var RELAY_PER_MESSAGE_LIMIT_BYTES = 1048576;
   var SNAPSHOT_BUDGET_BYTES = Math.floor(RELAY_PER_MESSAGE_LIMIT_BYTES * 0.8);
+  var SNAPSHOT_BUDGET_FRACTION = 0.8;
   var TRUNCATION_VIEWPORT_MULTIPLIER = 3;
   var SCROLL_THROTTLE_MS = 200;
   var OVERLAY_THROTTLE_MS = 500;
@@ -18,6 +19,9 @@
   var CONTROL = { START: "dash:dom-stream-start", STOP: "dash:dom-stream-stop", PAUSE: "dash:dom-stream-pause", RESUME: "dash:dom-stream-resume", SUBTREE_REQUEST: "dash:ps-subtree-request" };
   var STREAM = { SNAPSHOT: "ext:dom-snapshot", MUTATIONS: "ext:dom-mutations", SCROLL: "ext:dom-scroll", OVERLAY: "ext:dom-overlay", DIALOG: "ext:dom-dialog", READY: "ext:dom-ready", REQUEST_SNAPSHOT: "ext:request-snapshot", STATE: "ext:stream-state", SUBTREE_RESPONSE: "ext:ps-subtree-response" };
   var DIFF_OP = { ADD: "add", REMOVE: "rm", ATTR: "attr", TEXT: "text", VALUE: "value", SHADOW_ROOT: "shadow-root", FRAME: "frame", STYLE_SOURCE: "style-source" };
+  var BODY_NID = "body";
+  var PARSER_SAFE_TAG = "ps-node";
+  var PARSER_SAFE_TAG_ATTR = "data-ps-tag";
 
   function createStreamSessionId(nowMs, rand) { return "stream_" + nowMs.toString(36) + "_" + rand; }
 // PhantomStream capture core: DOM snapshot + MutationObserver diff streaming.
@@ -66,7 +70,94 @@
 // SNAPSHOT_BUDGET_BYTES is the 80% truncation budget derived from it
 // (replaces the reference's inline Math.floor(limit * 0.8) computation).
 // Both are imported, never redefined, so capture and relay stay in sync.
+// They are the DEFAULTS: createCapture's messageLimitBytes and
+// snapshotBudgetBytes options override them per instance for local recorders
+// that never pass through a relay (quick task 261202-jwf), and every budget
+// pass compares against those instance values.
 void RELAY_PER_MESSAGE_LIMIT_BYTES;
+void SNAPSHOT_BUDGET_BYTES;
+
+// Cadence of the CSSOM full style re-collect safety net, in ms (quick task
+// 261202-jwf, D 1.2). The per-flush reconcile skips a scope whose cheap
+// signature is unchanged; at most once per this interval it re-collects every
+// known scope anyway, which catches a rule edit that keeps cssRules.length.
+// Fingerprints still dedupe the result, so an unchanged sheet sends nothing.
+var STYLE_FULL_RECONCILE_MS = 2000; // 2 s
+
+// Parser-safe serialization tag sets (quick task 261202-jwf, D 3.2). They
+// mirror the HTML tree-construction rules that rewrite script-built nesting
+// when serialized markup is parsed again; neutralizeParserHostileNesting reads
+// them. Only HTML-namespace elements are renamed or count as matches.
+var PARSER_SAFE_HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
+var PARSER_SAFE_SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
+var PARSER_SAFE_MATHML_NAMESPACE = 'http://www.w3.org/1998/Math/MathML';
+// (a) an element of one of these tags inside a same-tag ancestor
+var PARSER_SAFE_SAME_TAG = { button: true, a: true, form: true, nobr: true };
+// (b) a start tag that closes an open <p>
+var PARSER_SAFE_BLOCK_CLOSERS = {
+  address: true, article: true, aside: true, blockquote: true, center: true,
+  details: true, dialog: true, dir: true, div: true, dl: true, fieldset: true,
+  figcaption: true, figure: true, footer: true, header: true, hgroup: true,
+  main: true, menu: true, nav: true, ol: true, p: true, search: true,
+  section: true, summary: true, ul: true, h1: true, h2: true, h3: true,
+  h4: true, h5: true, h6: true, pre: true, listing: true, form: true,
+  plaintext: true, xmp: true, table: true, hr: true, li: true, dd: true, dt: true
+};
+// (c) headings
+var PARSER_SAFE_HEADINGS = { h1: true, h2: true, h3: true, h4: true, h5: true, h6: true };
+// (d) the HTML "special" category, which stops the li/dd/dt scope walk
+var PARSER_SAFE_SPECIAL = {
+  address: true, applet: true, area: true, article: true, aside: true,
+  base: true, basefont: true, bgsound: true, blockquote: true, body: true,
+  br: true, button: true, caption: true, center: true, col: true,
+  colgroup: true, dd: true, details: true, dir: true, div: true, dl: true,
+  dt: true, embed: true, fieldset: true, figcaption: true, figure: true,
+  footer: true, form: true, frame: true, frameset: true, h1: true, h2: true,
+  h3: true, h4: true, h5: true, h6: true, head: true, header: true,
+  hgroup: true, hr: true, html: true, iframe: true, img: true, input: true,
+  keygen: true, li: true, link: true, listing: true, main: true,
+  marquee: true, menu: true, meta: true, nav: true, noembed: true,
+  noframes: true, noscript: true, object: true, ol: true, p: true,
+  param: true, plaintext: true, pre: true, script: true, search: true,
+  section: true, select: true, source: true, style: true, summary: true,
+  table: true, tbody: true, td: true, template: true, textarea: true,
+  tfoot: true, th: true, thead: true, title: true, tr: true, track: true,
+  ul: true, wbr: true, xmp: true
+};
+var PARSER_SAFE_LIST_WALK_EXEMPT = { address: true, div: true, p: true };
+var PARSER_SAFE_LI = { li: true };
+var PARSER_SAFE_DD_DT = { dd: true, dt: true };
+var PARSER_SAFE_SVG_INTEGRATION_POINTS = { foreignObject: true, desc: true, title: true };
+var PARSER_SAFE_MATHML_INTEGRATION_POINTS = { mi: true, mo: true, mn: true, ms: true, mtext: true, 'annotation-xml': true };
+// (e) the only element content a <select> keeps through a parse
+var PARSER_SAFE_SELECT_CONTENT = { option: true, optgroup: true, hr: true, script: true, template: true };
+// (f) elements whose content parses as text
+var PARSER_SAFE_TEXT_ONLY = { textarea: true, xmp: true, plaintext: true };
+// (g) void elements, which cannot hold child nodes in markup
+var PARSER_SAFE_VOID = { img: true, input: true, br: true, hr: true, wbr: true, area: true, col: true, source: true, track: true };
+// (h) table structure
+var PARSER_SAFE_TABLE_PARTS = { caption: true, colgroup: true, col: true, thead: true, tbody: true, tfoot: true, tr: true, td: true, th: true };
+var PARSER_SAFE_TABLE_CHILDREN = { caption: true, colgroup: true, thead: true, tbody: true, tfoot: true, script: true, template: true, style: true };
+var PARSER_SAFE_VALID_PARENTS = {
+  caption: { table: true },
+  colgroup: { table: true },
+  thead: { table: true },
+  tbody: { table: true },
+  tfoot: { table: true },
+  tr: { thead: true, tbody: true, tfoot: true },
+  td: { tr: true },
+  th: { tr: true },
+  col: { colgroup: true }
+};
+var PARSER_SAFE_PART_CHILDREN = {
+  thead: { tr: true, script: true, template: true },
+  tbody: { tr: true, script: true, template: true },
+  tfoot: { tr: true, script: true, template: true },
+  tr: { td: true, th: true, script: true, template: true },
+  colgroup: { col: true, template: true }
+};
+// (i) document shell elements
+var PARSER_SAFE_SHELL = { html: true, head: true, body: true, frameset: true };
 
 // Attributes that need URL absolutification
 var URL_ATTRS = ['src', 'href', 'action', 'poster', 'data'];
@@ -435,6 +526,23 @@ function defaultMaskText(text) {
  * @property {(text: string, element: Element) => string} [maskInputFn]
  *   Optional (SEC-03). Custom input-value mask (rrweb signature). Same
  *   fail-closed containment as maskTextFn.
+ * @property {number} [messageLimitBytes]
+ *   Optional (quick task 261202-jwf), default RELAY_PER_MESSAGE_LIMIT_BYTES
+ *   (1 MiB). The largest wire message this capture emits, in UTF-8 bytes of
+ *   the JSON payload: it governs the snapshot hard reset, single mutation
+ *   diffs, mutation chunking and subtree responses. Only a positive finite
+ *   number is accepted; any other value falls back to the default. Relay
+ *   users keep the default, because the relay drops messages over 1 MiB;
+ *   local recorders that never pass through a relay (FSB records with 8 MiB)
+ *   may raise it.
+ * @property {number} [snapshotBudgetBytes]
+ *   Optional (quick task 261202-jwf), default
+ *   floor(messageLimitBytes * SNAPSHOT_BUDGET_FRACTION). The budget the
+ *   snapshot truncation passes and sidecar pruning aim for, in UTF-8 wire
+ *   bytes. Only a positive finite number is accepted; any other value falls
+ *   back to the default. Clamped to at most messageLimitBytes. Relay users
+ *   keep the default; local recorders may raise it (FSB records with 4 MiB)
+ *   so large pages keep every stylesheet.
  */
 
 /**
@@ -482,6 +590,19 @@ function createCapture(config) {
   var fetchStylesheet = typeof cfg.fetchStylesheet === 'function'
     ? cfg.fetchStylesheet
     : null;
+
+  // Per-instance budgets (quick task 261202-jwf, D 2.1). Only positive finite
+  // numbers are accepted; anything else falls back to the relay-sized
+  // defaults, so with no options the wire is unchanged. The snapshot budget
+  // never exceeds the message limit, or the hard reset in
+  // fitSnapshotPayloadForBudget would empty an over-budget snapshot instead
+  // of pruning it.
+  function positiveFiniteOption(value) {
+    return typeof value === 'number' && isFinite(value) && value > 0 ? value : null;
+  }
+  var messageLimitBytes = positiveFiniteOption(cfg.messageLimitBytes) || RELAY_PER_MESSAGE_LIMIT_BYTES;
+  var snapshotBudgetBytes = positiveFiniteOption(cfg.snapshotBudgetBytes) || Math.floor(messageLimitBytes * SNAPSHOT_BUDGET_FRACTION);
+  snapshotBudgetBytes = Math.min(snapshotBudgetBytes, messageLimitBytes);
 
   // SEC-03 privacy-masking config (plan 03-03, rrweb-compatible vocabulary
   // per 03-RESEARCH Pattern 5). Every option defaults OFF: with no masking
@@ -622,6 +743,16 @@ function createCapture(config) {
   var styleSourceRegistry = new Map();
   var styleOwnerToSourceKey = typeof WeakMap === 'function' ? new WeakMap() : null;
   var styleScopeRoots = new Map();
+  // CSSOM dedupe state (quick task 261202-jwf, D 1.1 / D 1.2), per session:
+  // styleSourceFingerprints maps sourceId -> fingerprint of the source the
+  // viewer holds, seeded from every emitted snapshot; styleScopeSignatures maps
+  // styleScopeKey -> cheap scope signature; styleSheetIdentities gives each
+  // CSSStyleSheet a stable counter for those signatures.
+  var styleSourceFingerprints = new Map();
+  var styleScopeSignatures = new Map();
+  var styleSheetIdentities = typeof WeakMap === 'function' ? new WeakMap() : null;
+  var nextStyleSheetIdentity = 1;
+  var lastFullStyleReconcileAt = 0;
   var nativeCssStyleSheetMethods = null;
   var flushingMutations = false;
 
@@ -660,6 +791,10 @@ function createCapture(config) {
     styleSourceRegistry.clear();
     styleScopeRoots.clear();
     styleOwnerToSourceKey = typeof WeakMap === 'function' ? new WeakMap() : null;
+    styleSourceFingerprints.clear();
+    styleScopeSignatures.clear();
+    styleSheetIdentities = typeof WeakMap === 'function' ? new WeakMap() : null;
+    lastFullStyleReconcileAt = 0;
   }
 
   function getCurrentStreamMetadata() {
@@ -693,6 +828,22 @@ function createCapture(config) {
     if (!nid) return null;
     if (nidToElement.get(nid) !== element) return null;
     return nid;
+  }
+
+  // Resolve the nid a childList add op uses as its parent, or an attributes
+  // op uses as its target (quick task 261127-u5c). The MAIN document <body>
+  // never receives a counter nid (the snapshot sidecar starts below it), so
+  // it resolves to the reserved BODY_NID; every other node resolves exactly
+  // as getTrackedNodeId does. Main document only: same-origin frame bodies
+  // are different elements that already carry counter nids from
+  // serializeFrameDocument. The body is deliberately kept out of
+  // elementToNid/nidToElement, so getNodeId, rm ops, subtree requests, and
+  // shadow hosts never see it. Used only for the add-op parent and the
+  // attr-op target: text ops keep getTrackedNodeId because a text op applies
+  // as textContent = text and would flatten the whole mirror body.
+  function mutationTargetNid(target) {
+    if (target && target === document.body) return BODY_NID;
+    return getTrackedNodeId(target);
   }
 
   function clearNodeMirror() {
@@ -850,6 +1001,7 @@ function createCapture(config) {
       cloneToNid: cloneToNid
     });
     if (subtreeResult && subtreeResult.drop) return null;
+    neutralizeParserHostileNesting(container, cloneToNid, { rootContext: 'container' });
 
     var shadowPayload = {
       hostNid: String(hostNid),
@@ -1088,6 +1240,36 @@ function createCapture(config) {
     };
   }
 
+  // 32-bit FNV-1a over UTF-16 code units (quick task 261202-jwf, D 1.1). Not a
+  // security hash: it only tells whether the viewer already holds a source.
+  function fnv1a32(text) {
+    var str = String(text || '');
+    var hash = 0x811c9dc5; // FNV-1a 32-bit offset basis
+    for (var i = 0; i < str.length; i++) {
+      hash ^= str.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193); // FNV-1a 32-bit prime
+    }
+    return (hash >>> 0).toString(16);
+  }
+
+  // Fingerprint of a style source as the viewer holds it: ownerKind, order,
+  // href, media, disabled, plus the length and FNV-1a hash of its cssText.
+  // Callers pass the source as collected (the same once-sanitized text a
+  // snapshot carries), so an unchanged source never pays a second CSS scrub.
+  function styleSourceFingerprint(source) {
+    var s = source || {};
+    var cssText = String(s.cssText || '');
+    return [
+      s.ownerKind || '',
+      s.order,
+      s.href || '',
+      s.media || '',
+      s.disabled ? 1 : 0,
+      cssText.length,
+      fnv1a32(cssText)
+    ].join('|');
+  }
+
   function safeStylesheetHref(href, doc) {
     if (!href) return '';
     var resolved = absolutifyUrl(String(href), doc);
@@ -1173,6 +1355,50 @@ function createCapture(config) {
       entries.push({ sheet: adoptedSheet, ownerNode: null, adopted: true });
     }
     return entries;
+  }
+
+  function styleSheetIdentity(sheet) {
+    if (!sheet || !styleSheetIdentities) return 0;
+    var identity = styleSheetIdentities.get(sheet);
+    if (!identity) {
+      identity = nextStyleSheetIdentity++;
+      styleSheetIdentities.set(sheet, identity);
+    }
+    return identity;
+  }
+
+  // Cheap per-scope signature (quick task 261202-jwf, D 1.2): per stylesheet
+  // entry, its sheet identity, cssRules.length (-1 when unreadable), disabled,
+  // media and RAW href. It never serializes rules, so the per-flush reconcile
+  // costs no CSS text. It reads the raw href attribute instead of calling
+  // styleOwnerHref, which counts blocked URL schemes as a side effect.
+  function styleScopeSignature(doc, root) {
+    var entries = styleSheetEntriesForScope(doc, root);
+    var parts = [];
+    for (var i = 0; i < entries.length; i++) {
+      var entry = entries[i] || {};
+      var sheet = entry.sheet || null;
+      var ownerNode = entry.ownerNode || null;
+      var ruleCount = -1;
+      try {
+        ruleCount = sheet && sheet.cssRules ? sheet.cssRules.length : -1;
+      } catch (err) {
+        ruleCount = -1; // cross-origin sheets throw on cssRules
+      }
+      var rawHref = '';
+      if (ownerNode && typeof ownerNode.getAttribute === 'function') {
+        rawHref = ownerNode.getAttribute('href') || '';
+      }
+      if (!rawHref && sheet && sheet.href) rawHref = String(sheet.href);
+      parts.push([
+        styleSheetIdentity(sheet),
+        ruleCount,
+        styleOwnerDisabled(ownerNode, sheet) ? 1 : 0,
+        styleOwnerMedia(ownerNode, sheet),
+        rawHref
+      ].join(','));
+    }
+    return parts.join(';');
   }
 
   function sourceFromStyleSheetEntry(entry, scope, order, doc, root) {
@@ -1299,12 +1525,21 @@ function createCapture(config) {
     if (!sourceId) return;
     var safeSource = null;
     if (action !== 'remove') {
+      // Quick task 261202-jwf (D 1.1): skip a source the viewer already
+      // holds. The fingerprint is taken before the re-sanitize below.
+      var fingerprint = styleSourceFingerprint(source);
+      if (styleSourceFingerprints.get(sourceId) === fingerprint) return;
       safeSource = Object.assign({}, source, {
         sourceId: sourceId,
         scope: cloneStyleScope(scope || source.scope),
         cssText: sanitizeCssTextForSource(source.cssText || '')
       });
       safeSource.approxBytes = wireByteLength(safeSource.cssText || '');
+      styleSourceFingerprints.set(sourceId, fingerprint);
+    } else {
+      // A remove is only meaningful for a source the viewer holds.
+      if (!styleSourceFingerprints.has(sourceId)) return;
+      styleSourceFingerprints.delete(sourceId);
     }
     pendingStyleSourceChanges.set(sourceId, {
       op: DIFF_OP.STYLE_SOURCE,
@@ -1362,6 +1597,43 @@ function createCapture(config) {
         scope: entry ? entry.scope : cloneStyleScope(scope)
       }, entry ? entry.scope : scope, reason || 'cssom-style-source-stale');
     });
+    styleScopeSignatures.set(scopeKey, styleScopeSignature(docForScope, rootForScope));
+  }
+
+  // Quick task 261202-jwf (D 1.4): find the known style scope an owner lives
+  // in. An element (or a sheet's ownerNode) resolves through getRootNode(); a
+  // constructable sheet matches the first scope whose adoptedStyleSheets holds
+  // it. Returns a styleScopeRoots value, or null when no known scope matches.
+  function resolveStyleScopeForOwner(owner) {
+    if (!owner) return null;
+    var match = null;
+    var node = owner.nodeType ? owner : owner.ownerNode;
+    if (node) {
+      var rootNode = null;
+      try {
+        rootNode = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
+      } catch (err) {
+        rootNode = null;
+      }
+      if (!rootNode) return null;
+      styleScopeRoots.forEach(function(info) {
+        if (!match && info && info.root === rootNode) match = info;
+      });
+      if (!match) {
+        styleScopeRoots.forEach(function(info) {
+          if (!match && info && info.doc === rootNode) match = info;
+        });
+      }
+      return match;
+    }
+    styleScopeRoots.forEach(function(info) {
+      if (match || !info || !info.root) return;
+      try {
+        var adopted = info.root.adoptedStyleSheets;
+        if (adopted && Array.prototype.indexOf.call(adopted, owner) !== -1) match = info;
+      } catch (err) { /* adoptedStyleSheets unreadable in this scope */ }
+    });
+    return match;
   }
 
   function markStyleOwnerDirty(owner, reason) {
@@ -1369,6 +1641,14 @@ function createCapture(config) {
     var key = owner && styleOwnerToSourceKey ? styleOwnerToSourceKey.get(owner) : '';
     var entry = key ? styleSourceRegistry.get(key) : null;
     if (!entry) {
+      // An owner added after the snapshot is not registered yet: reconcile
+      // the scope it lives in, and fall back to a fresh snapshot only when no
+      // known scope matches (quick task 261202-jwf, D 1.4).
+      var info = resolveStyleScopeForOwner(owner);
+      if (info) {
+        queueStyleScopeReplacement(info.scope, info.root, reason || 'cssom-style-source-stale');
+        return;
+      }
       sendCssomFreshSnapshot('cssom-style-source-stale');
       return;
     }
@@ -1419,10 +1699,19 @@ function createCapture(config) {
     nativeCssStyleSheetMethods = null;
   }
 
-  function reconcileAdoptedStyleSheetsForScope(root, scope) {
+  // Periodic reconcile, run on every flush. It catches rule changes the
+  // patched prototype cannot see, such as a page insertRule from an extension's
+  // isolated world. It skips a scope whose cheap signature is unchanged unless
+  // forceFull is set (quick task 261202-jwf, D 1.2).
+  function reconcileAdoptedStyleSheetsForScope(root, scope, forceFull) {
     if (styleMode !== 'cssom') return;
     try {
       if (root && root.adoptedStyleSheets) {
+        if (!forceFull) {
+          var info = styleScopeRoots.get(styleScopeKey(scope)) || {};
+          var signature = styleScopeSignature(info.doc || root.ownerDocument || document, root);
+          if (styleScopeSignatures.get(styleScopeKey(scope)) === signature) return;
+        }
         queueStyleScopeReplacement(scope, root, 'adoptedStyleSheets');
       }
     } catch (err) {
@@ -1432,9 +1721,78 @@ function createCapture(config) {
 
   function reconcileAllKnownStyleScopes() {
     if (styleMode !== 'cssom') return;
+    // Safety net: at most once every STYLE_FULL_RECONCILE_MS, re-collect every
+    // scope even when its signature is unchanged (a same-count rule edit).
+    var now = Date.now();
+    var forceFull = (now - lastFullStyleReconcileAt) >= STYLE_FULL_RECONCILE_MS;
+    if (forceFull) lastFullStyleReconcileAt = now;
     styleScopeRoots.forEach(function(info) {
       if (!info || !info.root || !info.scope) return;
-      reconcileAdoptedStyleSheetsForScope(info.root, info.scope);
+      reconcileAdoptedStyleSheetsForScope(info.root, info.scope, forceFull);
+    });
+  }
+
+  // Visit every style scope an emitted snapshot payload carries: the document
+  // scope, each shadowRoots[] entry and each frames[] entry, recursing into
+  // each frame's own shadowRoots and frames. Entries without arrays are skipped.
+  function forEachEmittedStyleScope(payload, visit) {
+    var p = payload || {};
+    function visitSidecars(container) {
+      var shadowRoots = Array.isArray(container.shadowRoots) ? container.shadowRoots : [];
+      for (var s = 0; s < shadowRoots.length; s++) {
+        var shadow = shadowRoots[s] || {};
+        if (Array.isArray(shadow.styleSources)) {
+          visit({ kind: 'shadow', hostNid: String(shadow.hostNid) }, shadow.styleSources, shadow.styleStrategy || null);
+        }
+      }
+      var frames = Array.isArray(container.frames) ? container.frames : [];
+      for (var f = 0; f < frames.length; f++) {
+        var frame = frames[f] || {};
+        if (Array.isArray(frame.styleSources)) {
+          visit({ kind: 'frame', frameNid: String(frame.frameNid) }, frame.styleSources, frame.styleStrategy || null);
+        }
+        visitSidecars(frame);
+      }
+    }
+    if (Array.isArray(p.styleSources)) {
+      visit({ kind: 'document' }, p.styleSources, p.styleStrategy || null);
+    }
+    visitSidecars(p);
+  }
+
+  // Seed the dedupe state from an EMITTED snapshot (quick task 261202-jwf,
+  // D 1.1): the viewer now holds exactly the style sources the payload carries
+  // after budget pruning, and the snapshot supersedes any queued change.
+  function seedStyleSourceFingerprints(payload) {
+    if (styleMode !== 'cssom') return;
+    styleSourceFingerprints.clear();
+    pendingStyleSourceChanges.clear();
+    forEachEmittedStyleScope(payload, function(scope, styleSources) {
+      for (var i = 0; i < styleSources.length; i++) {
+        var source = styleSources[i];
+        if (!source || !source.sourceId) continue;
+        styleSourceFingerprints.set(String(source.sourceId), styleSourceFingerprint(source));
+      }
+    });
+    styleScopeSignatures.clear();
+    styleScopeRoots.forEach(function(info, scopeKey) {
+      if (!info || !info.root) return;
+      styleScopeSignatures.set(scopeKey, styleScopeSignature(info.doc || document, info.root));
+    });
+    lastFullStyleReconcileAt = Date.now();
+  }
+
+  // Heal a pruned snapshot (quick task 261202-jwf, D 1.3): when an emitted
+  // scope carries fewer styleSources than it collected, reconcile that scope
+  // now, so the dropped sources go out as style-source diffs in the next
+  // flush. Scopes the snapshot dropped whole have no viewer host to heal.
+  function healPrunedStyleScopes(payload) {
+    if (styleMode !== 'cssom') return;
+    forEachEmittedStyleScope(payload, function(scope, styleSources, styleStrategy) {
+      if (!styleStrategy) return;
+      if (styleSources.length < styleStrategy.sourceCount) {
+        queueStyleScopeReplacement(scope, null, 'snapshot-style-pruned');
+      }
     });
   }
 
@@ -1443,7 +1801,10 @@ function createCapture(config) {
     logger.warn('[DOM Stream] cssom resnapshot', {
       reason: reason || 'cssom-style-source-stale'
     });
-    safeSend(STREAM.SNAPSHOT, serializeDOM());
+    var snapshot = serializeDOM();
+    safeSend(STREAM.SNAPSHOT, snapshot);
+    seedStyleSourceFingerprints(snapshot);
+    healPrunedStyleScopes(snapshot);
   }
 
   function prepareFrameDocumentClone(frameDoc, bodyClone, cloneToNid) {
@@ -1528,6 +1889,7 @@ function createCapture(config) {
       cloneToNid: cloneToNid
     });
     if (subtreeResult && subtreeResult.drop) return null;
+    neutralizeParserHostileNesting(bodyClone, cloneToNid, { rootContext: 'container' });
 
     var nodeIds = buildNodeIdSidecar(bodyClone, cloneToNid, false);
     var frameShadowRoots = collectShadowRootPayloads(frameDoc.body, nodeIds);
@@ -2399,6 +2761,190 @@ function createCapture(config) {
     return placeholder;
   }
 
+  // Parser-safe serialization (quick task 261202-jwf, D 3.2). A DOM built by
+  // scripts can hold nesting that HTML text cannot express (a button inside a
+  // button, a link inside a link, a div inside a paragraph, a row without a
+  // tbody). The viewer's parse would rewrite it, moving content and breaking
+  // the positional nodeIds pairing. This pass renames such elements in the
+  // DETACHED clone to <ps-node data-ps-tag="original-tag"> placeholders, which
+  // the renderer restores right after its parse. It collects every element to
+  // rename from the ORIGINAL clone structure first, then renames: each
+  // placeholder takes the element's attributes, children, position and
+  // cloneToNid entry, so element order and count are unchanged and the
+  // nodeIds sidecar stays aligned. Renaming too much is harmless.
+  //
+  // options.rootContext: 'container' (snapshot body, frame body, shadow
+  // container) never renames the root, and the root bounds every walk;
+  // 'fragment' (add op and subtree response) evaluates the root too, and a
+  // fragment-root table part is never stray, because the viewer's <template>
+  // parse accepts table parts at its root. Returns the root to serialize,
+  // which is the placeholder when a fragment root was renamed. It runs after
+  // each site's last sanitizeForWire, so masking always sees original tags.
+  function neutralizeParserHostileNesting(root, cloneToNid, options) {
+    if (!root || typeof root.querySelectorAll !== 'function') return root;
+    var opts = options || {};
+    var fragment = opts.rootContext === 'fragment';
+    var evaluated = fragment ? [root] : [];
+    var descendants = root.querySelectorAll('*');
+    for (var d = 0; d < descendants.length; d++) evaluated.push(descendants[d]);
+
+    function scopedParent(el) {
+      if (!el || el === root) return null;
+      var parent = el.parentElement;
+      if (!parent) return null;
+      if (parent === root) return fragment ? root : null;
+      return parent;
+    }
+    function isHtmlIn(el, names) {
+      return !!(el && el.namespaceURI === PARSER_SAFE_HTML_NAMESPACE && names && names[el.localName] === true);
+    }
+    function isHtmlTag(el, tag) {
+      return !!(el && el.namespaceURI === PARSER_SAFE_HTML_NAMESPACE && el.localName === tag);
+    }
+    function hasNonWhitespaceText(el) {
+      for (var n = el.firstChild; n; n = n.nextSibling) {
+        if (n.nodeType === Node.TEXT_NODE && /[^ \t\n\f\r]/.test(n.data)) return true;
+      }
+      return false;
+    }
+    function stopsListWalk(el) {
+      if (el.namespaceURI === PARSER_SAFE_HTML_NAMESPACE) {
+        return PARSER_SAFE_SPECIAL[el.localName] === true && PARSER_SAFE_LIST_WALK_EXEMPT[el.localName] !== true;
+      }
+      if (el.namespaceURI === PARSER_SAFE_SVG_NAMESPACE) return PARSER_SAFE_SVG_INTEGRATION_POINTS[el.localName] === true;
+      if (el.namespaceURI === PARSER_SAFE_MATHML_NAMESPACE) return PARSER_SAFE_MATHML_INTEGRATION_POINTS[el.localName] === true;
+      return false;
+    }
+
+    var marked = new Set();
+    var renames = [];
+    function mark(el) {
+      if (marked.has(el)) return;
+      marked.add(el);
+      renames.push(el);
+    }
+    function markTablePartsUnder(node) {
+      for (var c = node.firstElementChild; c; c = c.nextElementSibling) {
+        if (isHtmlTag(c, 'table')) continue; // a nested table is judged on its own
+        if (isHtmlIn(c, PARSER_SAFE_TABLE_PARTS)) mark(c);
+        markTablePartsUnder(c);
+      }
+    }
+    function markTable(start) {
+      mark(start);
+      markTablePartsUnder(start);
+    }
+
+    // 1. A page-owned <ps-node> must never be upgraded by the viewer.
+    for (var s = 0; s < evaluated.length; s++) {
+      if (evaluated[s].localName === PARSER_SAFE_TAG) evaluated[s].removeAttribute(PARSER_SAFE_TAG_ATTR);
+    }
+
+    // 2. Collect from the original structure (rules a-i).
+    for (var e = 0; e < evaluated.length; e++) {
+      var el = evaluated[e];
+      if (el.namespaceURI !== PARSER_SAFE_HTML_NAMESPACE) continue;
+      var tag = el.localName;
+      var p = null;
+      if (PARSER_SAFE_SAME_TAG[tag] === true) {
+        for (p = scopedParent(el); p; p = scopedParent(p)) {
+          if (isHtmlTag(p, tag)) { mark(el); break; }
+        }
+      }
+      if (PARSER_SAFE_BLOCK_CLOSERS[tag] === true) {
+        for (p = scopedParent(el); p; p = scopedParent(p)) {
+          if (isHtmlTag(p, 'p')) mark(p);
+        }
+      }
+      if (PARSER_SAFE_HEADINGS[tag] === true && isHtmlIn(scopedParent(el), PARSER_SAFE_HEADINGS)) mark(el);
+      if (tag === 'li' || tag === 'dd' || tag === 'dt') {
+        var listMatch = tag === 'li' ? PARSER_SAFE_LI : PARSER_SAFE_DD_DT;
+        for (p = scopedParent(el); p; p = scopedParent(p)) {
+          if (isHtmlIn(p, listMatch)) { mark(el); break; }
+          if (stopsListWalk(p)) break;
+        }
+      }
+      if ((tag === 'option' || tag === 'optgroup') && isHtmlTag(scopedParent(el), 'option')) mark(el);
+      if (tag === 'optgroup' && isHtmlTag(scopedParent(el), 'optgroup')) mark(el);
+      if (tag === 'select') {
+        var selectDescendants = el.querySelectorAll('*');
+        for (var sd = 0; sd < selectDescendants.length; sd++) {
+          if (!isHtmlIn(selectDescendants[sd], PARSER_SAFE_SELECT_CONTENT)) { mark(el); break; }
+        }
+      }
+      if (PARSER_SAFE_TEXT_ONLY[tag] === true && el.firstElementChild) mark(el);
+      if (PARSER_SAFE_VOID[tag] === true && el.firstChild) mark(el);
+      if (PARSER_SAFE_SHELL[tag] === true && el !== root) mark(el);
+
+      // 3. Tables (rule h). A table the parser would restructure is renamed
+      // with all its table parts, stopping at nested tables.
+      if (tag === 'table') {
+        var badTable = hasNonWhitespaceText(el);
+        for (var tc = el.firstElementChild; tc && !badTable; tc = tc.nextElementSibling) {
+          if (isHtmlIn(tc, PARSER_SAFE_TABLE_CHILDREN)) continue;
+          if (isHtmlTag(tc, 'input') && String(tc.getAttribute('type') || '').toLowerCase() === 'hidden') continue;
+          badTable = true;
+        }
+        if (badTable) markTable(el);
+      }
+      if (PARSER_SAFE_TABLE_PARTS[tag] === true) {
+        var partParent = scopedParent(el);
+        if (!(fragment && el === root) && !isHtmlIn(partParent, PARSER_SAFE_VALID_PARENTS[tag])) {
+          markTable(el); // a stray table part
+        }
+        var allowedChildren = PARSER_SAFE_PART_CHILDREN[tag];
+        if (allowedChildren) {
+          var badPart = hasNonWhitespaceText(el);
+          for (var pc = el.firstElementChild; pc && !badPart; pc = pc.nextElementSibling) {
+            if (!isHtmlIn(pc, allowedChildren)) badPart = true;
+          }
+          if (badPart) {
+            // The nearest enclosing table, or the topmost part of the chain.
+            var top = el;
+            for (p = partParent; p; p = scopedParent(p)) {
+              if (isHtmlTag(p, 'table')) { top = p; break; }
+              if (isHtmlIn(p, PARSER_SAFE_TABLE_PARTS)) top = p;
+              else break;
+            }
+            markTable(top);
+          }
+        }
+      }
+    }
+
+    // 4. Rename. Order and count of elements are unchanged.
+    var result = root;
+    for (var r = 0; r < renames.length; r++) {
+      var original = renames[r];
+      var placeholder = (original.ownerDocument || document).createElement(PARSER_SAFE_TAG);
+      // The tag goes first, and a page-owned data-ps-tag on the original is
+      // not copied, so it can never override the real tag.
+      placeholder.setAttribute(PARSER_SAFE_TAG_ATTR, String(original.localName).toLowerCase());
+      var attrs = original.attributes;
+      for (var at = 0; at < attrs.length; at++) {
+        if (String(attrs[at].name).toLowerCase() === PARSER_SAFE_TAG_ATTR) continue;
+        try {
+          placeholder.setAttribute(attrs[at].name, attrs[at].value);
+        } catch (err) {
+          try {
+            placeholder.setAttributeNode(attrs[at].cloneNode(true));
+          } catch (err2) { /* an attribute no element can carry is dropped */ }
+        }
+      }
+      while (original.firstChild) placeholder.appendChild(original.firstChild);
+      if (original.parentNode) {
+        original.parentNode.replaceChild(placeholder, original);
+      } else {
+        result = placeholder;
+      }
+      if (cloneToNid && cloneToNid.has(original)) {
+        cloneToNid.set(placeholder, cloneToNid.get(original));
+        cloneToNid.delete(original);
+      }
+    }
+    return result;
+  }
+
   function utf8ByteLength(text) {
     var str = String(text || '');
     var bytes = 0;
@@ -2490,7 +3036,7 @@ function createCapture(config) {
       }));
     }
 
-    while (currentWireLength() > SNAPSHOT_BUDGET_BYTES && (keptShadowRoots.length || keptFrames.length)) {
+    while (currentWireLength() > snapshotBudgetBytes && (keptShadowRoots.length || keptFrames.length)) {
       var largestKind = '';
       var largestIndex = -1;
       var largestLength = -1;
@@ -2564,49 +3110,49 @@ function createCapture(config) {
       next.styleSources = next.styleSources.slice();
     }
 
-    while (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && next.inlineStyles.length) {
+    while (wireByteLength(next) > snapshotBudgetBytes && next.inlineStyles.length) {
       next.inlineStyles.pop();
       markSnapshotPayloadTruncated(next);
     }
-    while (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && next.stylesheets.length) {
+    while (wireByteLength(next) > snapshotBudgetBytes && next.stylesheets.length) {
       next.stylesheets.pop();
       markSnapshotPayloadTruncated(next);
     }
     // A single large CSSOM source can dominate the payload; shed sources before
     // dropping DOM structure so an oversized stylesheet cannot blow the cap.
-    while (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && Array.isArray(next.styleSources) && next.styleSources.length) {
+    while (wireByteLength(next) > snapshotBudgetBytes && Array.isArray(next.styleSources) && next.styleSources.length) {
       next.styleSources.pop();
       markSnapshotPayloadTruncated(next);
     }
 
-    if (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && next.htmlStyle) {
+    if (wireByteLength(next) > snapshotBudgetBytes && next.htmlStyle) {
       next.htmlStyle = '';
       markSnapshotPayloadTruncated(next);
     }
-    if (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && next.bodyStyle) {
+    if (wireByteLength(next) > snapshotBudgetBytes && next.bodyStyle) {
       next.bodyStyle = '';
       markSnapshotPayloadTruncated(next);
     }
-    if (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && Object.keys(next.htmlAttrs).length) {
+    if (wireByteLength(next) > snapshotBudgetBytes && Object.keys(next.htmlAttrs).length) {
       next.htmlAttrs = {};
       markSnapshotPayloadTruncated(next);
     }
-    if (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && Object.keys(next.bodyAttrs).length) {
+    if (wireByteLength(next) > snapshotBudgetBytes && Object.keys(next.bodyAttrs).length) {
       next.bodyAttrs = {};
       markSnapshotPayloadTruncated(next);
     }
-    if (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && next.title) {
+    if (wireByteLength(next) > snapshotBudgetBytes && next.title) {
       next.title = '';
       markSnapshotPayloadTruncated(next);
     }
-    if (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && next.url) {
+    if (wireByteLength(next) > snapshotBudgetBytes && next.url) {
       next.url = '';
       markSnapshotPayloadTruncated(next);
     }
 
-    if (wireByteLength(next) > SNAPSHOT_BUDGET_BYTES && clone && cloneToNid) {
+    if (wireByteLength(next) > snapshotBudgetBytes && clone && cloneToNid) {
       var cloneEls = cloneElementsWithNodeIds(clone, cloneToNid);
-      for (var i = cloneEls.length - 1; i >= 0 && wireByteLength(next) > SNAPSHOT_BUDGET_BYTES; i--) {
+      for (var i = cloneEls.length - 1; i >= 0 && wireByteLength(next) > snapshotBudgetBytes; i--) {
         var nid = cloneToNid.get(cloneEls[i]);
         if (markCloneNidTruncated(clone, cloneToNid, nid, truncatedNodeIds)) {
           next.html = clone.innerHTML || '';
@@ -2619,7 +3165,7 @@ function createCapture(config) {
       }
     }
 
-    if (wireByteLength(next) > RELAY_PER_MESSAGE_LIMIT_BYTES) {
+    if (wireByteLength(next) > messageLimitBytes) {
       next.html = '';
       next.nodeIds = [];
       next.shadowRoots = [];
@@ -2699,6 +3245,10 @@ function createCapture(config) {
   //   5. E2 text-childlist branch        -- 'text' dispatch (same seam)
   //   6. input/change value branch       -- 'input' dispatch (CAPT-05
   //      masking seam for event-driven form state)
+  // Markup paths (1, 2 and the shadow-root, frame and subtree-response
+  // clones) also run neutralizeParserHostileNesting AFTER their last
+  // sanitizeForWire call: a structural rename (quick task 261202-jwf), never a
+  // scrub, so masking and the URL and handler strips always see original tags.
   // Head inline <style> text additionally routes through the 'css' dispatch
   // at the serializeDOM collection site (a value scrub, not a markup walk).
   // Side channels that BYPASS the markup scrub AND the masking helpers BY
@@ -3304,6 +3854,10 @@ function createCapture(config) {
       replaceWithBlockPlaceholder(blockedPairs[br].orig, blockedPairs[br].clone, blockedRects[br], cloneToNid);
     }
 
+    // Parser-safe serialization (quick task 261202-jwf): after the last
+    // sanitizeForWire and the placeholder swaps, before html and nodeIds.
+    neutralizeParserHostileNesting(clone, cloneToNid, { rootContext: 'container' });
+
     // Collect stylesheet URLs from document.head
     var stylesheets = collectStylesheetsFrom(document);
 
@@ -3349,10 +3903,11 @@ function createCapture(config) {
       }
     } catch (e) { /* TreeWalker unavailable in this realm; truncation falls back to no-op */ }
 
-    // SNAPSHOT_BUDGET_BYTES is the imported 80%-of-relay-cap budget. Compare
-    // UTF-8 wire bytes, not UTF-16 code units, so non-ASCII snapshots respect
-    // the relay's byte cap.
-    if (wireByteLength(html) > SNAPSHOT_BUDGET_BYTES) {
+    // snapshotBudgetBytes is this instance's snapshot budget: by default the
+    // imported 80%-of-relay-cap SNAPSHOT_BUDGET_BYTES, or the host's
+    // snapshotBudgetBytes option (quick task 261202-jwf). Compare UTF-8 wire
+    // bytes, not UTF-16 code units, so non-ASCII snapshots respect the byte cap.
+    if (wireByteLength(html) > snapshotBudgetBytes) {
       truncated = true;
       var viewportCutoff = window.innerHeight * TRUNCATION_VIEWPORT_MULTIPLIER;
 
@@ -3379,9 +3934,9 @@ function createCapture(config) {
       // elements in document order and drops complete subtrees until under
       // cap. Only complete subtrees are removed -- never a mid-element cut.
       html = clone.innerHTML;
-      if (wireByteLength(html) > SNAPSHOT_BUDGET_BYTES) {
+      if (wireByteLength(html) > snapshotBudgetBytes) {
         var cloneEls2 = cloneElementsWithNodeIds(clone, cloneToNid);
-        for (var u = cloneEls2.length - 1; u >= 0 && wireByteLength(clone.innerHTML) > SNAPSHOT_BUDGET_BYTES; u--) {
+        for (var u = cloneEls2.length - 1; u >= 0 && wireByteLength(clone.innerHTML) > snapshotBudgetBytes; u--) {
           var placeholder2 = replaceWithTruncatedPlaceholder(cloneEls2[u], cloneToNid);
           if (placeholder2) {
             var placeholderNid2 = cloneToNid.get(placeholder2);
@@ -3404,6 +3959,7 @@ function createCapture(config) {
     var budgetInput = {
       html: html,
       nodeIds: nodeIds,
+      bodyNid: BODY_NID,
       truncated: truncated,
       missingDescendants: missingDescendants,
       stylesheets: stylesheets,
@@ -3445,6 +4001,7 @@ function createCapture(config) {
     var snapshotPayload = {
       html: html,
       nodeIds: nodeIds,
+      bodyNid: BODY_NID,
       shadowRoots: shadowRoots,
       frames: frames,
       truncated: truncated,
@@ -3572,6 +4129,8 @@ function createCapture(config) {
       cloneToNid: cloneToNid
     });
     if (subtreeResult && subtreeResult.drop) return null;
+    // Also serves subtree-fetch responses (serializeRequestedSubtree).
+    wireClone = neutralizeParserHostileNesting(wireClone, cloneToNid, { rootContext: 'fragment' });
     var nodeIds = buildNodeIdSidecar(wireClone, cloneToNid, true);
     var shadowRoots = collectShadowRootPayloads(el, nodeIds);
     var frames = collectFramePayloads(el, cloneToNid);
@@ -3651,7 +4210,7 @@ function createCapture(config) {
       streamSessionId: streamSessionId || '',
       snapshotId: currentSnapshotId || 0
     }, result);
-    if (response.status === 'ok' && wireByteLength(response) > RELAY_PER_MESSAGE_LIMIT_BYTES) {
+    if (response.status === 'ok' && wireByteLength(response) > messageLimitBytes) {
       response = Object.assign({
         requestId: request && request.requestId != null ? String(request.requestId) : '',
         nid: request && request.nid != null ? String(request.nid) : '',
@@ -3750,7 +4309,7 @@ function createCapture(config) {
             if (wireDroppedWithAncestors(added.parentElement)) continue;
             if (blockedWithAncestors(added.parentElement)) continue;
 
-            var parentNid = getTrackedNodeId(m.target);
+            var parentNid = mutationTargetNid(m.target);
             if (!parentNid) continue; // Parent not tracked
 
             var addedPayload = processAddedNode(added);
@@ -3837,8 +4396,13 @@ function createCapture(config) {
             && (attrNameLower === 'href' || attrNameLower === 'media' || attrNameLower === 'disabled')) {
           markStyleOwnerDirty(m.target, 'link-attr-mutated');
         }
-        var targetNid = getTrackedNodeId(m.target);
+        var targetNid = mutationTargetNid(m.target);
         if (!targetNid) continue;
+        // The snapshot's computed shell bodyStyle owns the mirror body's style
+        // attribute (serializeShellAttributes already excludes style), so a
+        // raw style op on the body would overwrite it with the page's inline
+        // declarations only. Body style changes are never streamed.
+        if (targetNid === BODY_NID && attrNameLower === 'style') continue;
 
         if (attrTargetTag === 'iframe' && attrNameLower === 'src') {
           registerFrameLoadListener(m.target, targetNid);
@@ -4007,13 +4571,13 @@ function createCapture(config) {
 
   function boundMutationDiffForBudget(diff, options) {
     if (!diff) return null;
-    if (wireByteLength(mutationPayloadForBudget([diff], options)) <= RELAY_PER_MESSAGE_LIMIT_BYTES) return diff;
+    if (wireByteLength(mutationPayloadForBudget([diff], options)) <= messageLimitBytes) return diff;
     var bounded = null;
     if (diff.op === DIFF_OP.ADD) bounded = boundedAddPlaceholder(diff);
     if (diff.op === DIFF_OP.FRAME) bounded = boundedFramePlaceholder(diff);
     if (diff.op === DIFF_OP.SHADOW_ROOT) bounded = boundedShadowRootPlaceholder(diff);
     if (!bounded) return null;
-    return wireByteLength(mutationPayloadForBudget([bounded], options)) <= RELAY_PER_MESSAGE_LIMIT_BYTES
+    return wireByteLength(mutationPayloadForBudget([bounded], options)) <= messageLimitBytes
       ? bounded
       : null;
   }
@@ -4032,14 +4596,14 @@ function createCapture(config) {
         continue;
       }
       var singlePayload = mutationPayloadForBudget([diff], options);
-      if (wireByteLength(singlePayload) > RELAY_PER_MESSAGE_LIMIT_BYTES) {
+      if (wireByteLength(singlePayload) > messageLimitBytes) {
         logger.warn('[DOM Stream] mutation diff dropped over budget', {
           op: diff && diff.op ? diff.op : ''
         });
         continue;
       }
       var nextChunk = chunk.concat([diff]);
-      if (chunk.length && wireByteLength(mutationPayloadForBudget(nextChunk, options)) > RELAY_PER_MESSAGE_LIMIT_BYTES) {
+      if (chunk.length && wireByteLength(mutationPayloadForBudget(nextChunk, options)) > messageLimitBytes) {
         safeSend(STREAM.MUTATIONS, mutationPayloadForBudget(chunk, options));
         chunk = [diff];
       } else {
@@ -4331,6 +4895,8 @@ function createCapture(config) {
     nextNodeId = 1;
     var snapshot = serializeDOM();
     safeSend(STREAM.SNAPSHOT, snapshot);
+    seedStyleSourceFingerprints(snapshot);
+    healPrunedStyleScopes(snapshot);
     startMutationStream();
     startValueCapture();
     startScrollTracker();
@@ -4383,6 +4949,7 @@ function createCapture(config) {
     if (!streaming) return null;
     if (!element || element.nodeType !== Node.ELEMENT_NODE) return null;
     if (element.isConnected === false && !getMutationFrameRecord(element)) return null;
+    // document.body deliberately resolves to null: BODY_NID is a structural anchor for body-level diffs, not an addressable element.
     return getTrackedNodeId(element);
   }
 

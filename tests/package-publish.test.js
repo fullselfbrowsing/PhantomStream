@@ -30,6 +30,8 @@ function exportKeys(pkg) {
     './protocol',
     './capture',
     './renderer',
+    './recorder',
+    './player',
     './relay',
     './transport/websocket',
     './adapters/playwright',

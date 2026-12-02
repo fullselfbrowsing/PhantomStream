@@ -37,10 +37,11 @@
 import { buildSnapshotHtml, buildFramePlaceholderHtml, gateSnapshotAssets } from './snapshot.js';
 import { applyMutations } from './diff.js';
 import { sanitizeFragment, scrubCssText, parseSrcsetCandidates } from './sanitize.js';
+import { restoreParserSafePlaceholders } from './parser-safe.js';
 import { createOverlays, mapRectToHost, OVERLAY_CSS } from './overlays.js';
 import { classifyAssetOrigin } from './asset-policy.js';
 import { createMediaPlayer } from './media-player.js';
-import { STREAM, CONTROL, isCurrentStream } from '../protocol/messages.js';
+import { STREAM, CONTROL, BODY_NID, isCurrentStream } from '../protocol/messages.js';
 import { reconcileMediaDrift, DEFAULT_MEDIA_RECONCILE_CONFIG } from '../protocol/media-reconcile.js';
 
 // ---- Phase 12 (MSEC-01/MSEC-02): the renderer pre-write fetch gate ----
@@ -230,13 +231,33 @@ export function gateAssetUrl(url, ctx) {
  *   Hide the local node highlight. Idempotent.
  * @property {(nid: string|number, options?: {reason?: string}) => string|null} requestSubtree
  *   Request a bounded fresh subtree for an indexed truncated marker. Returns
- *   the generated requestId, or null when the nid is invalid, missing, or
- *   already in flight.
+ *   the generated requestId, or null when the nid is invalid, missing,
+ *   already in flight, or the reserved BODY_NID (the body is a structural
+ *   anchor, not a recoverable subtree).
  * @property {(kind: string, renderFn: (payload: *, anchorRect: ?Object, layer: Element) => void) => void} registerOverlay
  *   Register a custom overlay kind (delegates to the overlays registry --
  *   the host-facing extension seam from D-10).
- * @property {(eventName: 'state'|'health', handler: (event: Object) => void) => (() => void)} on
- *   Subscribe to host-facing lifecycle and health events. Returns unsubscribe.
+ * @property {(eventName: 'state'|'health'|'loaded', handler: (event: Object) => void) => (() => void)} on
+ *   Subscribe to host-facing lifecycle, health, and loaded events. Returns
+ *   unsubscribe. 'state' and 'health' call the handler immediately with the
+ *   current value; 'loaded' never replays loads that happened before the
+ *   subscription (see ViewerLoadedEvent).
+ * @property {(payload: Object) => void} handleSnapshot
+ *   Host-driven snapshot entry point. Accepts a bare SnapshotPayload or a
+ *   { type, payload } envelope and behaves exactly like the STREAM.SNAPSHOT
+ *   dispatch target (identity adopted synchronously, mirror document loaded
+ *   later; subscribe to 'loaded' to learn when it is ready).
+ */
+
+/**
+ * Payload of the viewer 'loaded' event: the stream identity active when a
+ * snapshot's mirror document finished loading. Fired after the viewer has
+ * flipped to streaming, once per loaded snapshot document, never for the
+ * bare about:blank load, and never replayed to late subscribers.
+ *
+ * @typedef {Object} ViewerLoadedEvent
+ * @property {string} streamSessionId
+ * @property {number} snapshotId
  */
 
 /**
@@ -362,6 +383,18 @@ export function createViewer(options) {
       assetOriginPolicy: assetOriginPolicy,
       kind: kind || 'image'
     });
+  }
+
+  // URL gate for parser-safe restores in LIVE documents (quick task
+  // 261202-jwf). The snapshot string-layer gate never scans <ps-node>, and a
+  // restored <img> in the live mirror would fetch as soon as its src is set,
+  // before the post-parse gate runs. restoreParserSafePlaceholders therefore
+  // asks this filter for src / srcset / data-ps-currentsrc on restored img,
+  // input, source and track, and never sets a blocked value (null = drop).
+  function restoreUrlFilter(tag, attr, value) {
+    if (attr === 'srcset') return srcsetHasBlockedCandidate(value, gateAsset) ? null : value;
+    var kind = tag === 'source' ? 'source' : (tag === 'track' ? 'media' : 'image');
+    return gateAsset(value, kind).allow ? value : null;
   }
 
   /**
@@ -558,6 +591,9 @@ export function createViewer(options) {
     try {
       var scrubDoc = iframe.contentDocument;
       if (scrubDoc && scrubDoc.body) {
+        // Parser-safe restore (quick task 261202-jwf): right after the parse,
+        // before the scrub and identity pairing, with the live-document URL gate.
+        restoreParserSafePlaceholders(scrubDoc.body, { filterUrl: restoreUrlFilter });
         sanitizeFragment(scrubDoc.body, sanitizeCounters, logger);
         // DEFENSE-IN-DEPTH (MSEC-01): the authoritative snapshot gate already
         // ran at the string layer (handleSnapshot) so the parser never saw a
@@ -566,7 +602,7 @@ export function createViewer(options) {
         // consistent on the live mirror DOM.
         gateFragmentAssets(scrubDoc.body);
         if (lastSnapshotPayload) {
-          resetIdentityIndex(scrubDoc, lastSnapshotPayload.nodeIds || []);
+          resetIdentityIndex(scrubDoc, lastSnapshotPayload.nodeIds || [], lastSnapshotPayload.bodyNid);
           installStyleSources(scrubDoc, lastSnapshotPayload.styleSources || [], { kind: 'document' });
           installShadowRoots(scrubDoc, lastSnapshotPayload.shadowRoots || []);
           installFrames(scrubDoc, lastSnapshotPayload.frames || []);
@@ -602,6 +638,14 @@ export function createViewer(options) {
     } catch (e) { /* ignore: scroll restore is best-effort */ }
     viewerState = 'streaming';
     iframe.style.display = '';
+    // The 'loaded' event exists because handleSnapshot adopts the new
+    // identity synchronously while the mirror document loads later, and
+    // mutations sent before this load are dropped (or miss against the
+    // cleared identity index). Hosts that drive snapshots themselves (the
+    // player) wait for this event before sending that snapshot's
+    // mutations. It is the LAST statement so the viewer is already
+    // streaming and un-hidden when handlers run.
+    notifyLoaded();
   });
   root.appendChild(iframe);
 
@@ -663,6 +707,7 @@ export function createViewer(options) {
   };
   var stateListeners = new Set();
   var healthListeners = new Set();
+  var loadedListeners = new Set(); // 'loaded' subscribers; never replayed
   var disconnectTimer = null;
   var active = { streamSessionId: '', snapshotId: 0 };
   var lastScroll = { x: 0, y: 0 };
@@ -792,6 +837,26 @@ export function createViewer(options) {
     });
   }
 
+  /**
+   * Tell 'loaded' subscribers that the current snapshot's mirror document
+   * finished loading. Each handler gets its own fresh payload copy; a
+   * throwing handler is contained to the logger and never starves the
+   * others. Iterates a copy so a handler may unsubscribe itself.
+   */
+  function notifyLoaded() {
+    var event = {
+      streamSessionId: active.streamSessionId || '',
+      snapshotId: active.snapshotId || 0
+    };
+    Array.from(loadedListeners).forEach(function (handler) {
+      try {
+        handler({ streamSessionId: event.streamSessionId, snapshotId: event.snapshotId });
+      } catch (err) {
+        logger.error('[Renderer] event handler failed', 'loaded', err);
+      }
+    });
+  }
+
   function notifyHealth() {
     var event = healthSnapshot();
     healthListeners.forEach(function (handler) {
@@ -837,8 +902,17 @@ export function createViewer(options) {
   }
 
   function on(eventName, handler) {
-    if ((eventName !== 'state' && eventName !== 'health') || typeof handler !== 'function') {
+    if ((eventName !== 'state' && eventName !== 'health' && eventName !== 'loaded') ||
+        typeof handler !== 'function') {
       throw new Error('viewer-event-unsupported');
+    }
+    if (eventName === 'loaded') {
+      // No immediate call: 'loaded' reports future document loads only and
+      // never replays loads that happened before the subscription.
+      loadedListeners.add(handler);
+      return function unsubscribeViewerEvent() {
+        loadedListeners.delete(handler);
+      };
     }
     var listeners = eventName === 'state' ? stateListeners : healthListeners;
     listeners.add(handler);
@@ -911,6 +985,10 @@ export function createViewer(options) {
     if (nid === undefined || nid === null) return null;
     var key = String(nid);
     if (!key) return null;
+    // The body is a structural anchor, not a recoverable subtree (capture
+    // answers a body request content-free 'untracked'); hosts that need a
+    // full refresh call stop() then start() on the capture.
+    if (key === BODY_NID) return null;
     var target = resolveIndexedNode(key);
     if (!target) return null;
     if (pendingSubtreeRequests.has(key)) return null;
@@ -1041,7 +1119,7 @@ export function createViewer(options) {
     }
   }
 
-  function resetIdentityIndex(targetDoc, nodeIds) {
+  function resetIdentityIndex(targetDoc, nodeIds, bodyNid) {
     clearIdentityIndex();
     if (!targetDoc || !targetDoc.body) return;
     pairIdentityElements(
@@ -1049,6 +1127,16 @@ export function createViewer(options) {
       nodeIds,
       'snapshot'
     );
+    // Reserved main-body identity (quick task 261127-u5c): body-level add ops
+    // use it as their parent and body attr ops as their target. Captures older
+    // than that fix send no bodyNid and index exactly as before. Sidecar
+    // pairing stays authoritative: a non-conforming payload whose bodyNid
+    // reuses an already paired nid never re-points that nid at the body.
+    if (bodyNid !== undefined && bodyNid !== null && bodyNid !== ''
+        && !nidToNode.has(String(bodyNid))) {
+      nidToNode.set(String(bodyNid), targetDoc.body);
+      nodeToNid.set(targetDoc.body, String(bodyNid));
+    }
   }
 
   function resolveIndexedNode(nid) {
@@ -1104,11 +1192,25 @@ export function createViewer(options) {
     }
   }
 
+  // First DIRECT child of rootNode that is an installed style source with a
+  // numeric data-ps-style-order greater than order, or null (append). Children
+  // without a parsable order, such as string-level snapshot tags before the
+  // load-time re-install, are skipped.
+  function nextStyleSourceByOrder(rootNode, order) {
+    for (var child = rootNode.firstElementChild; child; child = child.nextElementSibling) {
+      if (!child.hasAttribute('data-ps-style-source-id')) continue;
+      var raw = child.getAttribute('data-ps-style-order');
+      if (raw === null || raw === '') continue;
+      var childOrder = Number(raw);
+      if (isFinite(childOrder) && childOrder > order) return child;
+    }
+    return null;
+  }
+
   function installOneStyleSource(targetDoc, rootNode, source) {
     var s = source || {};
     if (!targetDoc || !rootNode || !s.sourceId) return false;
     var existing = findStyleSourceElement(rootNode, s.sourceId);
-    if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
     var el = null;
     if (s.href && !hasDangerousStylesheetUrl(s.href)) {
       el = targetDoc.createElement('link');
@@ -1118,10 +1220,20 @@ export function createViewer(options) {
       el = targetDoc.createElement('style');
       setScopedStyleText(el, s.cssText || '');
     }
+    var order = typeof s.order === 'number' ? s.order : 0;
     el.setAttribute('data-ps-style-source-id', String(s.sourceId));
+    el.setAttribute('data-ps-style-order', String(order));
     if (s.media) el.setAttribute('media', String(s.media));
     if (s.disabled) el.setAttribute('data-ps-style-disabled', 'true');
-    rootNode.appendChild(el);
+    // Cascade order (quick task 261202-jwf, D 1.5). Capture sends only the
+    // sources that changed, so a replaced source keeps its position and a new
+    // source goes before the first source in this root with a greater order.
+    if (existing && existing.parentNode) {
+      existing.parentNode.insertBefore(el, existing);
+      existing.parentNode.removeChild(existing);
+    } else {
+      rootNode.insertBefore(el, nextStyleSourceByOrder(rootNode, order));
+    }
     // A disabled source must not apply in the mirror -- the diagnostic
     // attribute above is not enough. Disable the sheet itself, set after
     // insertion so the StyleSheet object exists to be disabled.
@@ -1200,8 +1312,7 @@ export function createViewer(options) {
       });
       return false;
     }
-    var existing = findStyleSourceElement(resolved.root, sourceId);
-    if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+    // installOneStyleSource replaces an existing node in place (cascade order).
     return installOneStyleSource(resolved.doc, resolved.root, source || {});
   }
 
@@ -1252,6 +1363,7 @@ export function createViewer(options) {
 
     var tpl = targetDoc.createElement('template');
     tpl.innerHTML = p.html || '';
+    restoreParserSafePlaceholders(tpl.content);
     sanitizeFragment(tpl.content, sanitizeCounters, logger);
     shadowRoot.appendChild(targetDoc.importNode(tpl.content, true));
     installStyleSources(targetDoc, p.styleSources || [], { kind: 'shadow', hostNid: p.hostNid });
@@ -1286,6 +1398,9 @@ export function createViewer(options) {
       var frameDoc = frameEl && frameEl.contentDocument;
       if (!frameDoc || !frameDoc.documentElement || !frameDoc.body) return false;
       removeIndexedSubtree(frameDoc.documentElement);
+      // Parser-safe restore before the scrub and pairing. This also runs from
+      // the frame load handler; repeating it is harmless.
+      restoreParserSafePlaceholders(frameDoc.body, { filterUrl: restoreUrlFilter });
       sanitizeFragment(frameDoc.body, sanitizeCounters, logger);
       if (p.htmlNid) {
         nidToNode.set(String(p.htmlNid), frameDoc.documentElement);
@@ -1590,6 +1705,7 @@ export function createViewer(options) {
 
     var tpl = targetDoc.createElement('template');
     tpl.innerHTML = p.html || '';
+    restoreParserSafePlaceholders(tpl.content);
     sanitizeFragment(tpl.content, sanitizeCounters, logger);
     // PRE-WRITE FETCH GATE (MSEC-01): template content is inert (no fetch), so
     // gating here -- before importNode -- is pre-write and safe.
@@ -2200,6 +2316,7 @@ export function createViewer(options) {
     lastTransportStatus = {};
     stateListeners.clear();
     healthListeners.clear();
+    loadedListeners.clear();
     viewerState = 'waiting';
   }
 

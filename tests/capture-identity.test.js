@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM, VirtualConsole } from 'jsdom';
 import { createCapture } from '../src/capture/index.js';
-import { STREAM, DIFF_OP } from '../src/protocol/messages.js';
+import { STREAM, DIFF_OP, BODY_NID } from '../src/protocol/messages.js';
 
 const AUDITED_GLOBALS = [
   'window', 'document', 'Node', 'NodeFilter', 'MutationObserver',
@@ -254,6 +254,144 @@ test('moving a tracked element preserves its nid across rm/add-compatible ops', 
         && Array.isArray(op.nodeIds)
         && op.nodeIds[0] === originalNid),
       'move emits an add-compatible op whose sidecar reuses the original nid'
+    );
+  } finally {
+    env.teardown();
+  }
+});
+
+// Quick task 261127-u5c: <body> itself never receives a counter nid (the
+// snapshot sidecar starts below it), so capture addresses the MAIN document
+// body through the reserved, non-numeric BODY_NID. Before this fix, direct
+// body children and body attribute changes were dropped with no op, no stale
+// miss, and no resync.
+
+test('snapshot carries the reserved BODY_NID as bodyNid without shifting nodeIds', async () => {
+  const env = setupEnv('<main id="root"><p id="a">a</p></main>');
+  try {
+    const transport = createLoopbackTransport();
+    env.capture = createCapture({ transport, logger: silentLogger() });
+    env.capture.start();
+    await settle(env.window);
+
+    assert.equal(typeof BODY_NID, 'string');
+    assert.equal(/^\d+$/.test(BODY_NID), false, 'BODY_NID can never collide with a counter nid');
+
+    const payload = snapshotPayload(transport);
+    assert.equal(payload.bodyNid, BODY_NID, 'main snapshots carry the reserved body identity');
+    assert.equal(payload.nodeIds[0], '1', 'the reserved id consumes no counter value');
+    assert.equal(payload.nodeIds.includes(BODY_NID), false, 'BODY_NID never enters the nodeIds sidecar');
+    assert.equal(
+      env.capture.getNodeId(env.document.body),
+      null,
+      'document.body is a structural anchor, not an addressable element'
+    );
+  } finally {
+    env.teardown();
+  }
+});
+
+test('direct <body> children stream as add ops on BODY_NID and their removal streams as rm', async () => {
+  const env = setupEnv('<main id="root"><p id="a">a</p></main>');
+  try {
+    const transport = createLoopbackTransport();
+    env.capture = createCapture({ transport, logger: silentLogger() });
+    env.capture.start();
+    await settle(env.window);
+
+    const root = env.document.getElementById('root');
+
+    const toast = env.document.createElement('div');
+    toast.id = 'body-toast';
+    toast.setAttribute('onclick', 'steal()');
+    toast.innerHTML = '<span>Saved</span>';
+    env.document.body.appendChild(toast);
+    await settle(env.window);
+
+    const toastAdds = mutationOps(transport).filter((op) => op.op === DIFF_OP.ADD);
+    assert.equal(toastAdds.length, 1, 'exactly one add op for the body-level toast');
+    const toastAdd = toastAdds[0];
+    assert.equal(toastAdd.parentNid, BODY_NID);
+    assert.equal(toastAdd.beforeNid, null, 'appended last, so no before sibling');
+    const toastNid = env.capture.getNodeId(toast);
+    assert.equal(typeof toastNid, 'string');
+    assert.equal(toastAdd.nodeIds[0], toastNid);
+    assert.ok(toastAdd.html.includes('id="body-toast"'), 'the toast subtree is serialized');
+    assert.equal(toastAdd.html.includes('onclick'), false, 'body children still pass the wire sanitizer');
+
+    const banner = env.document.createElement('div');
+    banner.id = 'body-banner';
+    banner.textContent = 'Cookie banner';
+    env.document.body.insertBefore(banner, root);
+    await settle(env.window);
+
+    const bannerAdd = mutationOps(transport).find((op) => op.op === DIFF_OP.ADD
+      && op.html.includes('id="body-banner"'));
+    assert.ok(bannerAdd, 'the inserted banner streams as an add op');
+    assert.equal(bannerAdd.parentNid, BODY_NID);
+    assert.equal(
+      bannerAdd.beforeNid,
+      env.capture.getNodeId(root),
+      'beforeNid resolution is unchanged for body-level inserts'
+    );
+
+    toast.remove();
+    await settle(env.window);
+
+    assert.ok(
+      mutationOps(transport).some((op) => op.op === DIFF_OP.REMOVE && op.nid === toastNid),
+      'removing the toast streams an rm op for its nid'
+    );
+  } finally {
+    env.teardown();
+  }
+});
+
+test('<body> attribute changes stream on BODY_NID except style, and bare body text stays dropped', async () => {
+  const env = setupEnv('<main id="root"><p id="a">a</p></main>');
+  try {
+    const transport = createLoopbackTransport();
+    env.capture = createCapture({ transport, logger: silentLogger() });
+    env.capture.start();
+    await settle(env.window);
+
+    env.document.body.classList.add('modal-open');
+    await settle(env.window);
+
+    const bodyAttrOps = mutationOps(transport)
+      .filter((op) => op.op === DIFF_OP.ATTR && op.nid === BODY_NID);
+    assert.deepEqual(
+      bodyAttrOps,
+      [{ op: DIFF_OP.ATTR, nid: BODY_NID, attr: 'class', val: 'modal-open' }],
+      'a body class change streams as an attr op on BODY_NID'
+    );
+
+    env.document.body.setAttribute('style', 'overflow: hidden;');
+    await settle(env.window);
+
+    assert.equal(
+      mutationOps(transport).filter((op) => op.nid === BODY_NID
+        && String(op.attr || '').toLowerCase() === 'style').length,
+      0,
+      'body style stays owned by the snapshot shell bodyStyle'
+    );
+
+    env.document.body.setAttribute('onclick', 'steal()');
+    await settle(env.window);
+
+    assert.equal(
+      mutationOps(transport).filter((op) => JSON.stringify(op).includes('onclick')).length,
+      0,
+      'a body handler attribute never reaches the wire'
+    );
+
+    env.document.body.appendChild(env.document.createTextNode('loose text'));
+    await settle(env.window);
+
+    assert.equal(
+      mutationOps(transport).filter((op) => op.op === DIFF_OP.TEXT && op.nid === BODY_NID).length,
+      0,
+      'bare text directly under the body keeps the drop (a text op would flatten the mirror body)'
     );
   } finally {
     env.teardown();

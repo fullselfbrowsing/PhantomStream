@@ -148,9 +148,17 @@ test('renderer innerHTML assignment sinks are allowlisted and explained', () => 
   }
 
   const diff = strippedRendererModule('diff.js');
+  // Quick task 261202-jwf: the ADD sink moved into parseAddOpNode, which wraps
+  // m.html in a STATIC <svg> or <math> wrapper when the parent is SVG/MathML
+  // (so add ops keep their namespace). It is still the only add-op sink and the
+  // count above is unchanged; the two pins below keep it pointed at m.html.
   assert.ok(
-    /tpl\.innerHTML\s*=\s*m\.html/.test(diff),
-    'diff.js innerHTML sink must remain the template parse of m.html'
+    /tpl\.innerHTML\s*=\s*wrapTag\s*\?/.test(diff),
+    'diff.js add-op innerHTML sink must remain the parseAddOpNode template parse'
+  );
+  assert.ok(
+    /parseAddOpNode\(m\.html\b/.test(diff),
+    'diff.js add-op sink must parse m.html through parseAddOpNode'
   );
   assert.ok(
     /tpl\.innerHTML\s*=\s*p\.html\s*\|\|\s*''/.test(diff),
@@ -246,7 +254,9 @@ test('docs/SECURITY.md exists and carries the embed security contract markers', 
     'maskAssetUrlFn',
     'referrer',
     'no-referrer',
-    'Parent-Realm Object-URL'
+    'Parent-Realm Object-URL',
+    // Quick task 261202-jwf: the parser-safe placeholder restore allowlist.
+    'Parser-safe placeholders'
   ];
 
   for (const marker of requiredMarkers) {

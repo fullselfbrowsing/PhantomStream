@@ -63,7 +63,7 @@ export { REMOTE_CONTROL_STATE_VALUES as REMOTE_CONTROL_STATE };
 
 /** Diff op codes carried in STREAM.MUTATIONS payloads. */
 export const DIFF_OP = {
-  /** { op:'add', parentNid, html, beforeNid|null, nodeIds:string[] } — insert serialized subtree */
+  /** { op:'add', parentNid, html, beforeNid|null, nodeIds:string[] } — insert serialized subtree; parentNid is a tracked element nid, or BODY_NID for a direct child of the main <body> */
   ADD: 'add',
   /** { op:'rm', nid } — remove subtree */
   REMOVE: 'rm',
@@ -88,6 +88,51 @@ export const DIFF_OP = {
  * nodeIds sidecars instead of mutating observed page elements.
  */
 export const NID_ATTR = 'data-fsb-nid';
+
+/**
+ * Reserved identity for the MAIN document `<body>` (quick task 261127-u5c).
+ *
+ * The snapshot sidecar starts below `<body>`, so the body itself never gets a
+ * counter nid. This value is non-numeric, so it can never collide with the
+ * capture counter (which only ever yields `String(n)` for n >= 1), and it
+ * consumes no counter value, so nodeIds sidecars keep their exact numbering.
+ *
+ * - Carried on every main snapshot as SnapshotPayload.bodyNid.
+ * - The add-op parentNid for a direct child of the main `<body>` (toasts,
+ *   modals, portals); beforeNid resolution is unchanged.
+ * - The attr-op nid for a `<body>` attribute change other than `style` (the
+ *   snapshot shell bodyStyle owns the mirror body's style attribute).
+ * - Not returned by capture getNodeId, and not a subtree-request target: the
+ *   body is a structural anchor for body-level diffs, not an addressable
+ *   element.
+ *
+ * Same-origin frame documents keep their counter htmlNid/bodyNid
+ * (FramePayload); only the main document body uses this value.
+ */
+export const BODY_NID = 'body';
+
+/**
+ * Parser-safe placeholder element and attribute (quick task 261202-jwf).
+ *
+ * A DOM built by scripts can hold nesting that HTML text cannot express: a
+ * `<button>` inside a `<button>`, an `<a>` inside an `<a>`, a `<div>` inside a
+ * `<p>`, a `<tr>` without a `<tbody>`, an `<img>` with children. Re-parsing the
+ * serialized HTML rewrites such a tree, which moves content and breaks the
+ * positional nodeIds pairing.
+ *
+ * - Capture renames each such element in its detached wire clone to
+ *   `<ps-node>` (PARSER_SAFE_TAG), copying every attribute and setting
+ *   PARSER_SAFE_TAG_ATTR to the lowercase original tag. Element order and
+ *   count are unchanged, so nodeIds sidecars stay aligned. Capture strips
+ *   PARSER_SAFE_TAG_ATTR from page-owned `<ps-node>` elements.
+ * - Viewers restore only an allowlist of tags (never script, iframe, object,
+ *   embed, style, link, meta, base, html, head, body or frameset), right
+ *   after each parse and before the post-parse scrub and identity pairing.
+ * - Viewers older than 0.3.0 render the placeholders as generic elements:
+ *   structure and nid pairing stay intact, only the original tags are lost.
+ */
+export const PARSER_SAFE_TAG = 'ps-node';
+export const PARSER_SAFE_TAG_ATTR = 'data-ps-tag';
 
 /**
  * @typedef {Object} StyleScope
@@ -131,7 +176,7 @@ export const NID_ATTR = 'data-fsb-nid';
 /**
  * @typedef {Object} AddDiffOp
  * @property {'add'} op
- * @property {string} parentNid        Parent node id in the current mirror
+ * @property {string} parentNid        Parent node id in the current mirror, or BODY_NID for a direct child of the main <body>
  * @property {string} html             Serialized subtree HTML, without framework identity attrs
  * @property {string|null} beforeNid   Insert before this sibling nid, or append when null
  * @property {string[]} nodeIds        Preorder ids for every serialized element in html
@@ -156,6 +201,8 @@ export const NID_ATTR = 'data-fsb-nid';
  * @property {string} kind              Frame policy kind, e.g. 'same-origin' or 'cross-origin'
  * @property {string} [html]            Serialized frame body HTML for accessible frames
  * @property {string[]} [nodeIds]       Preorder ids for serialized frame elements
+ * @property {string} [htmlNid]         Counter nid of the frame document <html> (empty string when unavailable)
+ * @property {string} [bodyNid]         Counter nid of the frame document <body> (empty string when unavailable)
  * @property {string[]} [stylesheets]   Absolutified stylesheet URLs
  * @property {string[]} [inlineStyles]  Sanitized inline style blocks
  * @property {StyleSource[]} [styleSources] Scoped CSSOM sources for this frame document
@@ -283,6 +330,7 @@ export const NID_ATTR = 'data-fsb-nid';
  * @typedef {Object} SnapshotPayload
  * @property {string} html              Serialized body innerHTML (style-inlined; framework identity-clean)
  * @property {string[]} nodeIds         Preorder ids for every serialized element in html
+ * @property {string} [bodyNid]         Reserved main <body> identity, always BODY_NID (absent on captures older than this fix)
  * @property {ShadowRootPayload[]} [shadowRoots] Open shadow roots keyed by host nid
  * @property {FramePayload[]} [frames]  Frame sidecars keyed by iframe nid
  * @property {boolean} truncated        True if the size budget forced subtree drops

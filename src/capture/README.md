@@ -39,6 +39,8 @@ const capture = createCapture({
 | `maskTextFn` / `maskInputFn` | no | asterisk mask | Custom masking functions. They are fail-closed: thrown errors are logged and the default mask is used. |
 | `styleMode` | no | `'computed'` | <code>'computed' &#124; 'cssom'</code> — default mode preserves the legacy curated computed-style snapshot path. CSSOM mode omits generated computed inline styles and transports scoped `styleSources[]` plus `styleStrategy` instead. |
 | `fetchStylesheet` | no | `null` | Optional synchronous hook used only by CSSOM mode when a stylesheet cannot expose readable `cssRules` and cannot be safely re-linked. Called as `fetchStylesheet({ href, scope, ownerKind })`; PhantomStream never performs hidden network fetches. |
+| `messageLimitBytes` | no | `RELAY_PER_MESSAGE_LIMIT_BYTES` (1 MiB) | The largest wire message this capture emits, in UTF-8 bytes of the JSON payload. It governs the snapshot hard reset, single mutation diffs, mutation chunking, and subtree responses. Positive finite numbers only; any other value is ignored. Relay users keep the default, because the relay drops messages over 1 MiB. Local recorders that never send through a relay, such as FSB, pass a larger value (FSB uses 8 MiB). The Playwright adapter forwards it through `captureOptions`. |
+| `snapshotBudgetBytes` | no | `floor(messageLimitBytes * 0.8)` | The budget the snapshot truncation passes and sidecar pruning aim for, in UTF-8 wire bytes, clamped to at most `messageLimitBytes`. Positive finite numbers only; any other value is ignored. Relay users keep the default. Local recorders pass a larger value so large pages keep every stylesheet (FSB uses 4 MiB). The Playwright adapter forwards it through `captureOptions`. |
 
 A readiness ping (`STREAM.READY`) is emitted once, at factory creation
 (divergence-ledger entry D3 — the reference pinged at script-load time).
@@ -99,6 +101,22 @@ const nid = capture.getNodeId(element);
 `Element`, or `null` for inactive sessions, skipped nodes, untracked nodes,
 non-elements, and disconnected elements. It is the capture-side bridge for
 semantic addressing; it exposes identity only, never mirrored content.
+
+The main document `<body>` itself never enters the `nodeIds` sidecar (the
+serializer starts below it), so capture addresses it with the reserved
+`BODY_NID` from the protocol module. Every main snapshot carries `bodyNid`
+set to `BODY_NID`, a non-numeric value outside the nid counter, so `nodeIds`
+numbering is unchanged. Elements appended or inserted directly under
+`<body>` (toasts, modals, portals) stream as add ops with
+`parentNid: BODY_NID`, with `beforeNid` resolved exactly as for any other
+parent, and `<body>` attribute changes stream as attr ops on `BODY_NID`
+except `style`: the snapshot's computed shell `bodyStyle` owns the mirror
+body's style. Bare text directly under `<body>` still drops, because a text
+op applies as `textContent =` and would flatten the whole mirror body.
+`BODY_NID` is a structural anchor, not an addressable element:
+`getNodeId(document.body)` stays `null`, and a subtree request for it is
+answered content-free as `untracked`. Same-origin frame documents are
+unchanged and keep their counter `htmlNid`/`bodyNid`.
 
 ## Phase 8 fidelity surfaces
 
@@ -179,6 +197,51 @@ add-op serialization policy: sanitized HTML, masking, URL absolutification,
 curated styles, `nodeIds`, `shadowRoots[]`, and `frames[]`. Miss responses are
 content-free and clear the request path without exposing page data.
 
+### Parser-safe serialization
+
+A DOM built by scripts can hold nesting that HTML text cannot express. Parsing
+the serialized markup again rewrites it: a `<button>` inside a `<button>` closes
+the outer one, an `<a>` inside an `<a>` is split, a `<div>` closes an open
+`<p>`, and a bare `<tr>` gets an implied `<tbody>`. On x.com this moved the
+sidebar column out of `<main>`, and every change of element count misaligned the
+positional `nodeIds` pairing, so later ops hit the wrong nodes.
+
+Capture therefore renames such elements in each detached wire clone to
+`<ps-node data-ps-tag="original-tag">` placeholders (`PARSER_SAFE_TAG` and
+`PARSER_SAFE_TAG_ATTR` in `src/protocol/messages.js`). A placeholder takes the
+element's attributes, children, position and node id, so element order and
+count stay the same and the sidecar stays aligned. The viewer restores the
+original tags right after its parse. The rule families, applied to
+HTML-namespace elements only (renaming too much is harmless):
+
+- `button`, `a`, `form` or `nobr` inside an ancestor with the same tag;
+- every `p` that contains a block element which would close it;
+- a heading directly inside a heading;
+- an `li` (or `dd`/`dt`) that reaches another `li` (or `dd`/`dt`) before a
+  special element other than `address`, `div` or `p`;
+- `option`/`optgroup` inside an `option`, `optgroup` inside an `optgroup`, and
+  a `select` holding anything other than `option`, `optgroup`, `hr`, `script`
+  or `template`;
+- `textarea`, `xmp` or `plaintext` with element children, and a void element
+  (`img`, `input`, `br`, `hr`, `wbr`, `area`, `col`, `source`, `track`) with
+  child nodes;
+- a table the parser would restructure (renamed with all its table parts,
+  stopping at nested tables), and stray table parts whose parent cannot hold
+  them; the root of an add op or subtree response is exempt from the stray rule,
+  because the viewer's `<template>` parse accepts table parts there;
+- `html`, `head`, `body` or `frameset` inside the clone.
+
+`neutralizeParserHostileNesting` runs at all five serialization sites: the
+`serializeDOM` body clone, shadow-root payloads, same-origin frame bodies,
+add-op clones, and subtree responses (which reuse the add-op path). It runs
+after each site's last `sanitizeForWire` call, so masking and the URL and
+handler strips always see the original tags; it is a structural rename, never a
+scrub. Capture also removes `data-ps-tag` from page-owned `<ps-node>` elements,
+so a page cannot ask the viewer to create a tag. Viewers older than 0.3.0 show
+the placeholders as generic elements: structure and node pairing stay intact,
+only the original tag is lost. The inject bundle mirrors the pass, pinned by
+`tests/inject-value-parity.test.js`.
+
 ## Phase 9 CSSOM style mode
 
 `styleMode: 'computed' | 'cssom'` controls how visual style fidelity is
@@ -210,9 +273,25 @@ Stylesheet fallback reasons are explicit and wire-visible:
 
 Live stylesheet changes stream as `DIFF_OP.STYLE_SOURCE` ops with
 `action: 'upsert' | 'replace' | 'remove'`. The payload is scoped the same way
-as snapshots. `CSSStyleSheet.insertRule` / `deleteRule` / `replaceSync` are
+as snapshots. Only sources that changed are sent: capture keeps a per-session
+fingerprint of each source the viewer holds (owner kind, order, href, media,
+disabled, plus the length and a 32-bit FNV-1a hash of the sanitized CSS text),
+seeded from every emitted snapshot after budget pruning. A source whose
+fingerprint matches is skipped, and a `remove` goes out only for a source the
+viewer holds. `CSSStyleSheet.insertRule` / `deleteRule` / `replaceSync` are
 patched while streaming in CSSOM mode; if a hook cannot be installed, capture
 logs `cssom-hook-unavailable` and sends a fresh snapshot rather than guessing.
+The patched methods cannot see rules the page adds from another JavaScript
+world, such as page `insertRule` calls when capture runs in an extension's
+isolated world. Each flush therefore compares a cheap per-scope signature
+(sheet identity, `cssRules.length`, disabled, media and href for each
+stylesheet) and re-collects a scope only when the signature changed. A full
+re-collect runs at most every 2000 ms (`STYLE_FULL_RECONCILE_MS`) to catch
+edits that keep the rule count; the fingerprints dedupe it, so it sends nothing
+unless something changed. When a snapshot had to drop style sources to fit its
+budget, the dropped sources go out as style-source ops in the next flush. A
+style owner added after the snapshot reconciles the scope it lives in; capture
+sends a fresh snapshot only when no known scope matches.
 If a known style owner cannot be reconciled, the op carries
 `cssom-style-source-stale` so the renderer can request recovery. Renderer-side
 scope misses surface as `stale-style-scope`.
@@ -294,6 +373,22 @@ divergence, so it lives here rather than in the differential ledger):
   snapshots and add ops. The observed page is no longer mutated for
   framework identity, page-owned `data-fsb-nid` remains page data, and
   `getNodeId(element) -> string|null` is the public live-element lookup.
+- **E5 (quick task 261127-u5c, fidelity fix)** — body-level mutations: the
+  reference resolves add-op parents and attr targets through dataset nid
+  reads, and `<body>` never carries one, so elements appended directly to
+  the body (toasts, modals, portals) and attribute changes on the body were
+  dropped with no op, no stale miss, and no resync. Capture now addresses
+  the main body as the reserved `BODY_NID` (see "Node identity and semantic
+  addressing" above): direct body children emit add ops with
+  `parentNid: BODY_NID` (beforeNid resolution unchanged), and body attribute
+  changes emit attr ops on `BODY_NID` except `style`. Bare body text keeps
+  the drop, and frames are unchanged. Host UI placed directly under the body
+  now streams too, so same-page hosts exclude it with `skipElement`, exactly
+  as the viewer root already requires. Ledgered as **D28** in
+  `tests/differential/divergence-ledger.js`: `D28-body-level-mutations`
+  (mismatch, pinned by the `body-level-mutations` oracle scenario) and
+  `D28-body-nid-snapshot-key` (documented mapping for the new snapshot key),
+  and covered end-to-end in `tests/renderer-loopback.test.js`.
 
 ## Environment
 

@@ -15,6 +15,7 @@ Module split (the seams jsdom forces — see Environment):
 ```
 snapshot.js   buildSnapshotHtml(payload) -> string   pure srcdoc builder
 diff.js       applyMutations(doc, ops, counters, hooks)     Document-parameterized applier
+parser-safe.js  restoreParserSafePlaceholders(root, options)  parser-safe placeholder restore
 overlays.js   createOverlays / mapRectToHost / OVERLAY_CSS
 index.js      createViewer factory + barrel re-exports of all of the above
 ```
@@ -25,7 +26,8 @@ index.js      createViewer factory + barrel re-exports of all of the above
 import { createViewer } from '@full-self-browsing/phantom-stream/renderer';
 
 const viewer = createViewer({ container, transport, logger });
-// -> { detach, destroy, registerOverlay, on, resolveNode, highlightNode, clearHighlight, requestSubtree }
+// -> { detach, destroy, clearHighlight, getViewportMapping, highlightNode, on,
+//      registerOverlay, requestSubtree, resolveNode, handleSnapshot }
 ```
 
 Calling the factory auto-attaches a live mirror: the viewer root (stamped
@@ -105,12 +107,23 @@ streaming.
   safe after `detach()`.
 - `registerOverlay(kind, renderFn)` — register a custom overlay kind (the
   host-facing extension seam, below).
+- `getViewportMapping()` — return cloned `scale`, `viewport`, and
+  `container` geometry so host-owned input overlays can map host points to
+  capture-page coordinates. It never exposes mirrored content.
 - `on(eventName, handler)` — subscribe to host-facing events. Supports
-  `state` and `health`, immediately calls the handler with the current
-  snapshot of that event, and returns an unsubscribe function. Unknown event
-  names throw `Error('viewer-event-unsupported')` at subscription time.
+  `state`, `health`, and `loaded`, and returns an unsubscribe function.
+  `state` and `health` immediately call the handler with the current value
+  of that event; `loaded` never replays loads that happened before the
+  subscription. Unknown event names, or a handler that is not a function,
+  throw `Error('viewer-event-unsupported')` at subscription time.
   The viewer emits events only; visible badges, banners, logs, and status
   UI belong to the host application.
+- `handleSnapshot(payload)` — the host-driven snapshot entry point. It
+  accepts a bare `SnapshotPayload` or a `{ type, payload }` envelope and
+  behaves exactly like the `STREAM.SNAPSHOT` dispatch target: the new
+  identity is adopted synchronously, and the mirror document loads later
+  (subscribe to `loaded` to learn when it is ready). Viewers created with
+  the `mount` alias need no transport and render through this call.
 - `resolveNode(nid)` — resolve a PhantomStream nid through the viewer's
   internal identity index. Returns a fresh geometry/identity object
   (`nid`, `exists`, `rect`, `streamSessionId`, `snapshotId`) or `null` for
@@ -122,7 +135,10 @@ streaming.
 - `clearHighlight()` — remove the local semantic highlight. Idempotent.
 - `requestSubtree(nid, options?)` — ask capture for one missing or truncated
   subtree. Returns a generated request id when the nid is current and no
-  request for that nid is already in flight, otherwise `null`. Requests carry
+  request for that nid is already in flight, otherwise `null`. The reserved
+  `BODY_NID` always returns `null`: the body is a structural anchor, not a
+  recoverable subtree (hosts call capture `stop()` then `start()` for a full
+  refresh). Requests carry
   the active `streamSessionId`/`snapshotId`; stale, miss, and mismatched
   `STREAM.SUBTREE_RESPONSE` frames are ignored softly and clear only their
   matching latch.
@@ -134,6 +150,15 @@ snapshot's `nodeIds` sidecar after post-parse sanitization. Add ops extend
 the index from their own `nodeIds` sidecars, and remove ops delete the removed
 subtree before it leaves the mirror. A paired `WeakMap<Node, nid>` is kept
 only for internal cleanup; neither map is exposed to hosts.
+
+When a snapshot carries `bodyNid` (the reserved `BODY_NID`, stamped by
+captures since quick task 261127-u5c), the mirror `<body>` is indexed under
+it after sidecar pairing, unless that nid is already paired, so body-level
+add ops (`parentNid: BODY_NID`) and body attr ops resolve like any other
+nid. Sidecar pairing stays authoritative for a non-conforming payload that
+reuses a paired nid. Payloads without `bodyNid` index exactly as before; a
+body-level op against them soft-fails as a stale miss and recovers through
+the normal resync path.
 
 Diff application receives identity hooks from `createViewer`. `diff.js` does
 not own an identity selector fallback, and normal nid-addressed ops do not use
@@ -191,6 +216,37 @@ Stale, gone, skipped, blocked, untracked, or mismatched responses do not mutate
 the mirror. The latch is bounded so one missing region cannot create request
 storms.
 
+### Parser-safe placeholders
+
+Capture renames elements whose nesting HTML text cannot express (a button
+inside a button, a link inside a link, a div inside a paragraph, a row without
+a tbody) to `<ps-node data-ps-tag="original-tag">`, so the parse keeps the tree
+and the positional `nodeIds` pairing. `restoreParserSafePlaceholders(root,
+options)` in `parser-safe.js` turns them back into their tags right after EVERY
+parse, before `sanitizeFragment` and identity pairing: the snapshot `load`
+handler, `installOneShadowRoot`, the frame document index, subtree responses,
+the shadow-root replacement in `diff.js`, and every ADD op. Restored elements
+therefore always pass through the post-parse scrub and the asset gate.
+
+Only button, a, form, nobr, p, h1-h6, li, dd, dt, option, optgroup, select,
+textarea, xmp, plaintext, img, input, br, hr, wbr, area, col, source, track,
+table, tbody, thead, tfoot, tr, td, th, caption and colgroup are restored.
+script, iframe, object, embed, style, link, meta, base, html, head, body,
+frameset and any other tag stay inert generic `<ps-node>` elements. In the two
+live documents (the snapshot mirror and same-origin frame mirrors) a restored
+img, input, source or track gets its `src`, `srcset` and `data-ps-currentsrc`
+only through the viewer's asset gate, because the string-layer gate never scans
+`<ps-node>` and a live `<img>` fetches as soon as its `src` is set. Template
+parses are inert and are gated before `importNode`, as before.
+
+An ADD op whose parent is an SVG element (other than `foreignObject`, `desc`
+or `title`) parses inside an `<svg>` wrapper, and one under a MathML element
+(other than `mi`, `mo`, `mn`, `ms`, `mtext` or `annotation-xml`) inside a
+`<math>` wrapper, so `<clipPath>` or `<linearGradient>` keep the SVG namespace.
+When the wrapper yields no element (an HTML breakout tag such as `<div>`), the
+op parses again without it. The wrapper also fixes add ops in recordings made
+before this change.
+
 ## Phase 9 CSSOM reconstruction
 
 When capture runs with `styleMode: 'cssom'`, snapshots and scoped sidecars may
@@ -209,6 +265,12 @@ Each installed node is stamped with `data-ps-style-source-id`, so later
 selector fallback. The op contract is
 `action: 'upsert' | 'replace' | 'remove'`; upsert/replace carry a sanitized
 `source`, while remove only needs the `sourceId` and `scope`.
+
+Installed nodes also carry `data-ps-style-order` (the source's `order`).
+Capture sends only the sources that changed, so the renderer keeps cascade
+order itself: a replace swaps the node in place, and a new source is inserted
+before the first source in the same root with a greater order (or appended
+when there is none).
 
 CSS text always routes through `scrubCssText` before insertion, matching the
 snapshot CSP and sandbox contract. If the scope cannot be resolved, or the
@@ -254,6 +316,31 @@ Health snapshots are privacy-bounded telemetry. They include:
 
 Health snapshots never include mirrored `html`, text node contents, raw
 payload objects, page `url`, page `title`, or DOM nodes.
+
+### `loaded`
+
+```js
+const offLoaded = viewer.on('loaded', (event) => {
+  // event is exactly { streamSessionId, snapshotId }: the identity of the
+  // snapshot whose mirror document just finished loading.
+});
+```
+
+`loaded` fires after each snapshot's mirror document finishes loading, once
+per loaded document, after the viewer has started streaming that document
+(the mirror is already un-hidden when handlers run). The bare `about:blank`
+load before any snapshot never fires it. The payload is the viewer's active
+identity at load time, `{ streamSessionId, snapshotId }`, and each handler
+receives its own copy. It does **not** replay: a handler subscribed after a
+load never hears about that load. Handler errors are contained to the
+logger, and `destroy()` drops every subscription.
+
+It exists for hosts that sequence work against the new document. A snapshot
+adopts its identity synchronously, but its document loads later, and
+mutations that arrive before the load are dropped (see Known remaining
+behaviors). A host that drives snapshots itself waits for `loaded` before
+sending that snapshot's mutations; the playback player does exactly this
+on every seek.
 
 ## Overlay channel contract (VIEW-04)
 
@@ -323,7 +410,7 @@ are pinned end-to-end by `tests/renderer-loopback.test.js`.
 ## Divergence ledger
 
 Phase 1 discipline: every intentional departure from the reference viewer is
-explicit, never accidental. Entries R1-R12; "drop" means FSB dashboard
+explicit, never accidental. Entries R1-R13; "drop" means FSB dashboard
 chrome removed, "divergence" means changed behavior, "reconstruction" means
 parity values rebuilt from documentation because the source asset is not
 vendored.
@@ -386,6 +473,17 @@ vendored.
   un-hide). Relatedly, the viewer stays `streaming` across re-snapshots
   (reference parity): mutations carrying the new identity apply without
   waiting for a new load event.
+- **R13 — The mirror `<body>` is indexed under the snapshot `bodyNid`.** The
+  reference viewer's mirror body never carried a nid, so body-level ops had
+  nothing to resolve against (and the reference capture never sent them).
+  The viewer now indexes the mirror body under the snapshot's reserved
+  `bodyNid` after sidecar pairing, never shadowing a paired nid, so direct
+  body children (toasts, modals, portals) and body attribute changes apply;
+  `requestSubtree(BODY_NID)` returns `null`. Snapshots without `bodyNid`
+  index exactly as before. Because body-level additions now stream, a
+  same-page host that mounts UI directly under `<body>` must exclude it with
+  the recursion guard predicate above (quick task 261127-u5c; capture README
+  E5; differential ledger D28).
 
 ## Phase 3 security behavior
 
@@ -416,7 +514,9 @@ The Phase 3 security pipeline is always on and documented in
   between the srcdoc write and the load event are dropped (the reference
   gates on streaming state). The miss accounting + `CONTROL.START` resync
   self-heals any resulting drift; do not write tests that assume zero loss
-  before the first load.
+  before the first load. Hosts that drive snapshots themselves (through
+  `handleSnapshot` or a private transport) wait for the `loaded` event
+  before sending that snapshot's mutations, so nothing is lost.
 
 ## Environment
 
@@ -436,7 +536,10 @@ The Phase 3 security pipeline is always on and documented in
   `cd.open(); cd.write(iframe.srcdoc); cd.close();` — after which diff
   applies hit the written document because the viewer reads
   `contentDocument` fresh per message (see
-  `tests/renderer-loopback.test.js`). Real browsers parse srcdoc natively;
+  `tests/renderer-loopback.test.js`). `cd.close()` already makes jsdom fire
+  one asynchronous load on the iframe. Dispatching another load by hand
+  makes the viewer re-pair its identity index against a mirror that may
+  already be mutated, so new tests rely on the close-fired load alone. Real browsers parse srcdoc natively;
   visual parity and real-browser srcdoc rendering are verified manually via
   the loopback demo.
 - Running the test suite requires Node >= 20.19 (jsdom 29 engines floor);

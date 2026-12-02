@@ -1,6 +1,6 @@
 {
   "name": "@full-self-browsing/phantom-stream",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "DOM-native live browser mirroring: snapshot + MutationObserver diff streaming with stable node identity, compressed transport, and bidirectional remote control.",
   "type": "module",
   "main": "src/index.js",
@@ -55,6 +55,16 @@
       "types": "./dist/types/renderer/index.d.ts",
       "import": "./src/renderer/index.js",
       "default": "./src/renderer/index.js"
+    },
+    "./recorder": {
+      "types": "./dist/types/recorder/index.d.ts",
+      "import": "./src/recorder/index.js",
+      "default": "./src/recorder/index.js"
+    },
+    "./player": {
+      "types": "./dist/types/player/index.d.ts",
+      "import": "./src/player/index.js",
+      "default": "./src/player/index.js"
     },
     "./relay": {
       "types": "./dist/types/relay/index.d.ts",

@@ -164,6 +164,47 @@ function countControlStarts(transport) {
   return transport.sent.filter((m) => m.type === CONTROL.START).length;
 }
 
+/**
+ * Resolve on the iframe's next load event or after 250 ms, whichever comes
+ * first. jsdom fires the initial about:blank load once, asynchronously,
+ * after creation (real browsers fire it synchronously at insertion), so
+ * tests await it before the first snapshot: it can then never be mistaken
+ * for a snapshot load.
+ */
+function firstLoad(iframe) {
+  return new Promise((resolve) => {
+    let timer = null;
+    function finish() {
+      iframe.removeEventListener('load', finish);
+      clearTimeout(timer);
+      resolve();
+    }
+    timer = setTimeout(finish, 250);
+    iframe.addEventListener('load', finish);
+  });
+}
+
+/** Resolve on the iframe's next load event. */
+function nextLoad(iframe) {
+  return new Promise((resolve) => {
+    iframe.addEventListener('load', () => resolve(), { once: true });
+  });
+}
+
+/**
+ * Close-only srcdoc glue: write the srcdoc string into contentDocument.
+ * close() alone makes jsdom fire exactly ONE asynchronous load on the
+ * iframe. No load is dispatched by hand: a second load would re-run the
+ * viewer's positional identity re-pairing against a mirror that may
+ * already be mutated.
+ */
+function glueSrcdoc(iframe) {
+  const cd = iframe.contentDocument;
+  cd.open();
+  cd.write(iframe.getAttribute('srcdoc'));
+  cd.close();
+}
+
 // --- Factory-time validation ------------------------------------------------
 
 test('createViewer throws viewer-container-required for missing or non-element containers', () => {
@@ -690,6 +731,98 @@ test('detach removes the root, unsubscribes, and ignores later snapshots; destro
     env.viewer.destroy();
     env.viewer.detach();
     assert.equal(transport.unsubscribeCount, 1, 'idempotent: no double unsubscribe');
+  } finally {
+    env.teardown();
+  }
+});
+
+// --- loaded event -------------------------------------------------------------
+
+test("on('loaded') fires once per loaded snapshot document after the streaming flip and never replays past loads", async () => {
+  const env = setupEnv();
+  try {
+    const transport = createRecordingTransport();
+    env.viewer = createViewer({
+      container: env.container,
+      transport,
+      logger: silentLogger(),
+    });
+    const iframe = env.container.querySelector('iframe');
+    await firstLoad(iframe);
+
+    const early = [];
+    const displayInHandler = [];
+    const offEarly = env.viewer.on('loaded', (event) => {
+      early.push(event);
+      displayInHandler.push(iframe.style.display);
+    });
+    assert.equal(typeof offEarly, 'function', 'on() returns an unsubscribe function');
+    assert.equal(early.length, 0, 'subscribing never calls the handler');
+
+    let loaded = nextLoad(iframe);
+    transport.emit(STREAM.SNAPSHOT, snapshotPayload());
+    glueSrcdoc(iframe);
+    await loaded;
+    assert.equal(early.length, 1, 'exactly one loaded event for the snapshot document');
+    assert.deepEqual(early[0], { streamSessionId: 'stream_a_b', snapshotId: 111 });
+    assert.equal(displayInHandler[0], '', 'the viewer already flipped to streaming inside the handler');
+
+    const late = [];
+    env.viewer.on('loaded', (event) => late.push(event));
+    assert.equal(late.length, 0, 'a late subscriber never hears about past loads');
+
+    loaded = nextLoad(iframe);
+    transport.emit(STREAM.SNAPSHOT, snapshotPayload({ snapshotId: 222 }));
+    glueSrcdoc(iframe);
+    await loaded;
+    assert.equal(early.length, 2);
+    assert.deepEqual(early[1], { streamSessionId: 'stream_a_b', snapshotId: 222 });
+    assert.equal(late.length, 1);
+    assert.deepEqual(late[0], { streamSessionId: 'stream_a_b', snapshotId: 222 });
+    assert.notEqual(early[1], late[0], 'each handler receives its own payload copy');
+
+    offEarly();
+    loaded = nextLoad(iframe);
+    transport.emit(STREAM.SNAPSHOT, snapshotPayload({ snapshotId: 333 }));
+    glueSrcdoc(iframe);
+    await loaded;
+    assert.equal(early.length, 2, 'an unsubscribed handler hears nothing');
+    assert.equal(late.length, 2);
+    assert.deepEqual(late[1], { streamSessionId: 'stream_a_b', snapshotId: 333 });
+  } finally {
+    env.teardown();
+  }
+});
+
+test('loaded handlers are contained and unknown event names still throw', async () => {
+  const env = setupEnv();
+  try {
+    const transport = createRecordingTransport();
+    const logger = recordingLogger();
+    env.viewer = createViewer({
+      container: env.container,
+      transport,
+      logger,
+    });
+    const iframe = env.container.querySelector('iframe');
+    await firstLoad(iframe);
+
+    env.viewer.on('loaded', () => {
+      throw new Error('host handler failure');
+    });
+    const calls = [];
+    env.viewer.on('loaded', (event) => calls.push(event));
+
+    const loaded = nextLoad(iframe);
+    transport.emit(STREAM.SNAPSHOT, snapshotPayload());
+    glueSrcdoc(iframe);
+    await loaded;
+
+    assert.equal(calls.length, 1, 'a throwing handler never starves the next one');
+    const loadedErrors = logger.errors.filter((args) => args.includes('loaded'));
+    assert.equal(loadedErrors.length, 1, 'the throw routes to logger.error exactly once');
+    assert.throws(() => env.viewer.on('loaded', 'nope'), /viewer-event-unsupported/);
+    assert.throws(() => env.viewer.on('bogus', () => {}), /viewer-event-unsupported/);
   } finally {
     env.teardown();
   }
