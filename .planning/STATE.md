@@ -28,7 +28,7 @@ See: .planning/PROJECT.md (updated 2026-06-19)
 Phase: 15
 Plan: Not started
 Status: Milestone complete
-Last activity: 2026-11-28 - Completed quick task 261127-v9q: recorder + player modules
+Last activity: 2026-12-02 - Completed quick task 261202-jwf: playback fidelity fixes (style-source dedupe, recording budgets, parser-safe serialization)
 
 **v2.0 phase order:** 12 → 13 → 14 → 15
 
@@ -183,6 +183,7 @@ None yet.
 | 261127-v9q | Record and playback: viewer `loaded` event, `./recorder` (timestamped keyframe chunks, host marks) and `./player` (seek, speed, inert mirror) + Chromium end-to-end test | 2026-11-28 | 0608f9a..8110aa7 | [261127-v9q-recorder-player-modules](./quick/261127-v9q-recorder-player-modules/) |
 | fast | Release prep 0.3.0 (version bump in package.json + lock, CHANGELOG dated, package:check + publish dry run green) | 2026-11-28 | 3a1fdaf | — |
 | fast | CI: pin runners to ubuntu-24.04 (ubuntu-latest is 26.04, unsupported by Playwright 1.60) | 2026-11-28 | f16d493 | — |
+| 261202-jwf | Playback fidelity for FSB recordings: send only changed style sources (fingerprints, scope signature, pruned-snapshot healing, cascade-order replace), `messageLimitBytes` / `snapshotBudgetBytes` capture options, parser-safe serialization (`ps-node` placeholders restored by the viewer, SVG/MathML add-op wrapper) | 2026-12-02 | 9236ca6..3e98a5d | [261202-jwf-playback-fidelity-send-only-changed-styl](./quick/261202-jwf-playback-fidelity-send-only-changed-styl/) |
 
 ## Deferred Items
 
