@@ -15,6 +15,7 @@ Module split (the seams jsdom forces — see Environment):
 ```
 snapshot.js   buildSnapshotHtml(payload) -> string   pure srcdoc builder
 diff.js       applyMutations(doc, ops, counters, hooks)     Document-parameterized applier
+parser-safe.js  restoreParserSafePlaceholders(root, options)  parser-safe placeholder restore
 overlays.js   createOverlays / mapRectToHost / OVERLAY_CSS
 index.js      createViewer factory + barrel re-exports of all of the above
 ```
@@ -214,6 +215,37 @@ then indexed through the same hooks used by snapshots and add ops.
 Stale, gone, skipped, blocked, untracked, or mismatched responses do not mutate
 the mirror. The latch is bounded so one missing region cannot create request
 storms.
+
+### Parser-safe placeholders
+
+Capture renames elements whose nesting HTML text cannot express (a button
+inside a button, a link inside a link, a div inside a paragraph, a row without
+a tbody) to `<ps-node data-ps-tag="original-tag">`, so the parse keeps the tree
+and the positional `nodeIds` pairing. `restoreParserSafePlaceholders(root,
+options)` in `parser-safe.js` turns them back into their tags right after EVERY
+parse, before `sanitizeFragment` and identity pairing: the snapshot `load`
+handler, `installOneShadowRoot`, the frame document index, subtree responses,
+the shadow-root replacement in `diff.js`, and every ADD op. Restored elements
+therefore always pass through the post-parse scrub and the asset gate.
+
+Only button, a, form, nobr, p, h1-h6, li, dd, dt, option, optgroup, select,
+textarea, xmp, plaintext, img, input, br, hr, wbr, area, col, source, track,
+table, tbody, thead, tfoot, tr, td, th, caption and colgroup are restored.
+script, iframe, object, embed, style, link, meta, base, html, head, body,
+frameset and any other tag stay inert generic `<ps-node>` elements. In the two
+live documents (the snapshot mirror and same-origin frame mirrors) a restored
+img, input, source or track gets its `src`, `srcset` and `data-ps-currentsrc`
+only through the viewer's asset gate, because the string-layer gate never scans
+`<ps-node>` and a live `<img>` fetches as soon as its `src` is set. Template
+parses are inert and are gated before `importNode`, as before.
+
+An ADD op whose parent is an SVG element (other than `foreignObject`, `desc`
+or `title`) parses inside an `<svg>` wrapper, and one under a MathML element
+(other than `mi`, `mo`, `mn`, `ms`, `mtext` or `annotation-xml`) inside a
+`<math>` wrapper, so `<clipPath>` or `<linearGradient>` keep the SVG namespace.
+When the wrapper yields no element (an HTML breakout tag such as `<div>`), the
+op parses again without it. The wrapper also fixes add ops in recordings made
+before this change.
 
 ## Phase 9 CSSOM reconstruction
 

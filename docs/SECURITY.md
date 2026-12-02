@@ -101,6 +101,21 @@ must mirror arbitrary real pages without breaking benign markup.
   serialized and reparsed. String scrub/reparse is the mXSS anti-pattern this pipeline avoids.
 - Strips and scrubs are counted and logged. They are never silent health events.
 
+Parser-safe placeholders. Capture renames elements whose nesting HTML text cannot express (for
+example a button inside a button) to `<ps-node data-ps-tag="original-tag">` in the detached wire
+clone, after masking and the capture-side strips, and removes `data-ps-tag` from every page-owned
+`<ps-node>`, so a page cannot ask the viewer to create a tag. The viewer restores a placeholder only
+when its tag is on an allowlist: button, a, form, nobr, p, h1-h6, li, dd, dt, option, optgroup,
+select, textarea, xmp, plaintext, img, input, br, hr, wbr, area, col, source, track, table, tbody,
+thead, tfoot, tr, td, th, caption and colgroup. `script`, `iframe`, `object`, `embed`, `style`,
+`link`, `meta`, `base`, `html`, `head`, `body` and `frameset` are never restored and stay inert
+generic elements. The restore runs right after each parse and before the post-parse scrub and the
+asset gate, so restored elements get the same `on*`, URL-scheme and fetch treatment as any other
+element. In the live snapshot and frame documents, where a restored `<img>` would fetch as soon as
+its `src` is set, `src`, `srcset` and `data-ps-currentsrc` on restored img, input, source and track
+are passed through the viewer's asset gate first and dropped when blocked. Template parses are inert
+and are gated before `importNode`. No new `innerHTML` sink exists for this.
+
 ## 4. Masking Guarantees
 
 Masking is capture-side only. Masked content is transformed before transport and never appears

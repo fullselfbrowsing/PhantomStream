@@ -11,7 +11,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { BODY_NID } from '../src/protocol/messages.js';
+import { BODY_NID, PARSER_SAFE_TAG, PARSER_SAFE_TAG_ATTR } from '../src/protocol/messages.js';
 import { SNAPSHOT_BUDGET_FRACTION } from '../src/protocol/constants.js';
 
 const MODULE = readFileSync('src/capture/index.js', 'utf8');
@@ -198,4 +198,51 @@ test('inject bundle mirrors the per-instance budget options (quick task 261202-j
     false,
     'inject bundle budget passes compare against snapshotBudgetBytes / messageLimitBytes, never the module constants'
   );
+});
+
+// Quick task 261202-jwf Fix 3: parser-safe serialization. Capture renames
+// elements whose nesting HTML text cannot express to <ps-node data-ps-tag>
+// placeholders at every serialization site, after the last sanitizeForWire.
+// A bundle without the pass would ship restructured, misaligned snapshots for
+// Playwright, CDP and bookmarklet sessions only.
+const PARSER_SAFE_REQUIRED = [
+  'function neutralizeParserHostileNesting(root, cloneToNid, options)',
+  "neutralizeParserHostileNesting(clone, cloneToNid, { rootContext: 'container' });",
+  "neutralizeParserHostileNesting(container, cloneToNid, { rootContext: 'container' });",
+  "neutralizeParserHostileNesting(bodyClone, cloneToNid, { rootContext: 'container' });",
+  "wireClone = neutralizeParserHostileNesting(wireClone, cloneToNid, { rootContext: 'fragment' });",
+];
+
+test('inject bundle mirrors parser-safe serialization (quick task 261202-jwf Fix 3)', () => {
+  for (const needle of PARSER_SAFE_REQUIRED) {
+    assert.ok(
+      MODULE.includes(needle),
+      `module src/capture/index.js must contain: ${needle}`
+    );
+    assert.ok(
+      INJECT.includes(needle),
+      `inject bundle src/adapters/playwright-inject.js must mirror: ${needle}`
+    );
+  }
+
+  // Definition + serializeDOM + serializeOpenShadowRoot + serializeFrameDocument
+  // + processAddedNode (which also serves subtree-fetch responses).
+  assert.equal(
+    countOccurrences(MODULE_CODE, 'neutralizeParserHostileNesting('),
+    5,
+    'module defines neutralizeParserHostileNesting and calls it at the four serialization sites'
+  );
+  assert.equal(
+    countOccurrences(INJECT_CODE, 'neutralizeParserHostileNesting('),
+    5,
+    'inject bundle defines neutralizeParserHostileNesting and calls it at the four serialization sites'
+  );
+
+  // The bundle inlines protocol constants, so the wire values must match.
+  for (const inline of [
+    'var PARSER_SAFE_TAG = ' + JSON.stringify(PARSER_SAFE_TAG) + ';',
+    'var PARSER_SAFE_TAG_ATTR = ' + JSON.stringify(PARSER_SAFE_TAG_ATTR) + ';',
+  ]) {
+    assert.ok(INJECT.includes(inline), `inject bundle must inline the protocol value: ${inline}`);
+  }
 });

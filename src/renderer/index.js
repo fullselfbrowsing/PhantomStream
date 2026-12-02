@@ -37,6 +37,7 @@
 import { buildSnapshotHtml, buildFramePlaceholderHtml, gateSnapshotAssets } from './snapshot.js';
 import { applyMutations } from './diff.js';
 import { sanitizeFragment, scrubCssText, parseSrcsetCandidates } from './sanitize.js';
+import { restoreParserSafePlaceholders } from './parser-safe.js';
 import { createOverlays, mapRectToHost, OVERLAY_CSS } from './overlays.js';
 import { classifyAssetOrigin } from './asset-policy.js';
 import { createMediaPlayer } from './media-player.js';
@@ -384,6 +385,18 @@ export function createViewer(options) {
     });
   }
 
+  // URL gate for parser-safe restores in LIVE documents (quick task
+  // 261202-jwf). The snapshot string-layer gate never scans <ps-node>, and a
+  // restored <img> in the live mirror would fetch as soon as its src is set,
+  // before the post-parse gate runs. restoreParserSafePlaceholders therefore
+  // asks this filter for src / srcset / data-ps-currentsrc on restored img,
+  // input, source and track, and never sets a blocked value (null = drop).
+  function restoreUrlFilter(tag, attr, value) {
+    if (attr === 'srcset') return srcsetHasBlockedCandidate(value, gateAsset) ? null : value;
+    var kind = tag === 'source' ? 'source' : (tag === 'track' ? 'media' : 'image');
+    return gateAsset(value, kind).allow ? value : null;
+  }
+
   /**
    * Build the renderer-owned dimensioned blocked-origin placeholder ELEMENT
    * (the DOM-fragment twin of snapshot.js's string placeholder; renderer-owned
@@ -578,6 +591,9 @@ export function createViewer(options) {
     try {
       var scrubDoc = iframe.contentDocument;
       if (scrubDoc && scrubDoc.body) {
+        // Parser-safe restore (quick task 261202-jwf): right after the parse,
+        // before the scrub and identity pairing, with the live-document URL gate.
+        restoreParserSafePlaceholders(scrubDoc.body, { filterUrl: restoreUrlFilter });
         sanitizeFragment(scrubDoc.body, sanitizeCounters, logger);
         // DEFENSE-IN-DEPTH (MSEC-01): the authoritative snapshot gate already
         // ran at the string layer (handleSnapshot) so the parser never saw a
@@ -1347,6 +1363,7 @@ export function createViewer(options) {
 
     var tpl = targetDoc.createElement('template');
     tpl.innerHTML = p.html || '';
+    restoreParserSafePlaceholders(tpl.content);
     sanitizeFragment(tpl.content, sanitizeCounters, logger);
     shadowRoot.appendChild(targetDoc.importNode(tpl.content, true));
     installStyleSources(targetDoc, p.styleSources || [], { kind: 'shadow', hostNid: p.hostNid });
@@ -1381,6 +1398,9 @@ export function createViewer(options) {
       var frameDoc = frameEl && frameEl.contentDocument;
       if (!frameDoc || !frameDoc.documentElement || !frameDoc.body) return false;
       removeIndexedSubtree(frameDoc.documentElement);
+      // Parser-safe restore before the scrub and pairing. This also runs from
+      // the frame load handler; repeating it is harmless.
+      restoreParserSafePlaceholders(frameDoc.body, { filterUrl: restoreUrlFilter });
       sanitizeFragment(frameDoc.body, sanitizeCounters, logger);
       if (p.htmlNid) {
         nidToNode.set(String(p.htmlNid), frameDoc.documentElement);
@@ -1685,6 +1705,7 @@ export function createViewer(options) {
 
     var tpl = targetDoc.createElement('template');
     tpl.innerHTML = p.html || '';
+    restoreParserSafePlaceholders(tpl.content);
     sanitizeFragment(tpl.content, sanitizeCounters, logger);
     // PRE-WRITE FETCH GATE (MSEC-01): template content is inert (no fetch), so
     // gating here -- before importNode -- is pre-write and safe.

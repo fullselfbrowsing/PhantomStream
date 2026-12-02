@@ -112,6 +112,29 @@ export const NID_ATTR = 'data-fsb-nid';
 export const BODY_NID = 'body';
 
 /**
+ * Parser-safe placeholder element and attribute (quick task 261202-jwf).
+ *
+ * A DOM built by scripts can hold nesting that HTML text cannot express: a
+ * `<button>` inside a `<button>`, an `<a>` inside an `<a>`, a `<div>` inside a
+ * `<p>`, a `<tr>` without a `<tbody>`, an `<img>` with children. Re-parsing the
+ * serialized HTML rewrites such a tree, which moves content and breaks the
+ * positional nodeIds pairing.
+ *
+ * - Capture renames each such element in its detached wire clone to
+ *   `<ps-node>` (PARSER_SAFE_TAG), copying every attribute and setting
+ *   PARSER_SAFE_TAG_ATTR to the lowercase original tag. Element order and
+ *   count are unchanged, so nodeIds sidecars stay aligned. Capture strips
+ *   PARSER_SAFE_TAG_ATTR from page-owned `<ps-node>` elements.
+ * - Viewers restore only an allowlist of tags (never script, iframe, object,
+ *   embed, style, link, meta, base, html, head, body or frameset), right
+ *   after each parse and before the post-parse scrub and identity pairing.
+ * - Viewers older than 0.3.0 render the placeholders as generic elements:
+ *   structure and nid pairing stay intact, only the original tags are lost.
+ */
+export const PARSER_SAFE_TAG = 'ps-node';
+export const PARSER_SAFE_TAG_ATTR = 'data-ps-tag';
+
+/**
  * @typedef {Object} StyleScope
  * @property {'document'|'shadow'|'frame'} kind
  * @property {string} [hostNid]           Shadow host nid when kind is 'shadow'

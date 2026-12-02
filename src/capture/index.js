@@ -52,7 +52,15 @@ import {
   INLINE_STYLE_MAX_BYTES,
   ASSET_DATA_URI_MAX_BYTES,
 } from '../protocol/constants.js';
-import { STREAM, CONTROL, DIFF_OP, BODY_NID, createStreamSessionId } from '../protocol/messages.js';
+import {
+  STREAM,
+  CONTROL,
+  DIFF_OP,
+  BODY_NID,
+  PARSER_SAFE_TAG,
+  PARSER_SAFE_TAG_ATTR,
+  createStreamSessionId,
+} from '../protocol/messages.js';
 
 // RELAY_PER_MESSAGE_LIMIT_BYTES is the relay's hard per-message cap;
 // SNAPSHOT_BUDGET_BYTES is the 80% truncation budget derived from it
@@ -71,6 +79,81 @@ void SNAPSHOT_BUDGET_BYTES;
 // known scope anyway, which catches a rule edit that keeps cssRules.length.
 // Fingerprints still dedupe the result, so an unchanged sheet sends nothing.
 var STYLE_FULL_RECONCILE_MS = 2000; // 2 s
+
+// Parser-safe serialization tag sets (quick task 261202-jwf, D 3.2). They
+// mirror the HTML tree-construction rules that rewrite script-built nesting
+// when serialized markup is parsed again; neutralizeParserHostileNesting reads
+// them. Only HTML-namespace elements are renamed or count as matches.
+var PARSER_SAFE_HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
+var PARSER_SAFE_SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
+var PARSER_SAFE_MATHML_NAMESPACE = 'http://www.w3.org/1998/Math/MathML';
+// (a) an element of one of these tags inside a same-tag ancestor
+var PARSER_SAFE_SAME_TAG = { button: true, a: true, form: true, nobr: true };
+// (b) a start tag that closes an open <p>
+var PARSER_SAFE_BLOCK_CLOSERS = {
+  address: true, article: true, aside: true, blockquote: true, center: true,
+  details: true, dialog: true, dir: true, div: true, dl: true, fieldset: true,
+  figcaption: true, figure: true, footer: true, header: true, hgroup: true,
+  main: true, menu: true, nav: true, ol: true, p: true, search: true,
+  section: true, summary: true, ul: true, h1: true, h2: true, h3: true,
+  h4: true, h5: true, h6: true, pre: true, listing: true, form: true,
+  plaintext: true, xmp: true, table: true, hr: true, li: true, dd: true, dt: true
+};
+// (c) headings
+var PARSER_SAFE_HEADINGS = { h1: true, h2: true, h3: true, h4: true, h5: true, h6: true };
+// (d) the HTML "special" category, which stops the li/dd/dt scope walk
+var PARSER_SAFE_SPECIAL = {
+  address: true, applet: true, area: true, article: true, aside: true,
+  base: true, basefont: true, bgsound: true, blockquote: true, body: true,
+  br: true, button: true, caption: true, center: true, col: true,
+  colgroup: true, dd: true, details: true, dir: true, div: true, dl: true,
+  dt: true, embed: true, fieldset: true, figcaption: true, figure: true,
+  footer: true, form: true, frame: true, frameset: true, h1: true, h2: true,
+  h3: true, h4: true, h5: true, h6: true, head: true, header: true,
+  hgroup: true, hr: true, html: true, iframe: true, img: true, input: true,
+  keygen: true, li: true, link: true, listing: true, main: true,
+  marquee: true, menu: true, meta: true, nav: true, noembed: true,
+  noframes: true, noscript: true, object: true, ol: true, p: true,
+  param: true, plaintext: true, pre: true, script: true, search: true,
+  section: true, select: true, source: true, style: true, summary: true,
+  table: true, tbody: true, td: true, template: true, textarea: true,
+  tfoot: true, th: true, thead: true, title: true, tr: true, track: true,
+  ul: true, wbr: true, xmp: true
+};
+var PARSER_SAFE_LIST_WALK_EXEMPT = { address: true, div: true, p: true };
+var PARSER_SAFE_LI = { li: true };
+var PARSER_SAFE_DD_DT = { dd: true, dt: true };
+var PARSER_SAFE_SVG_INTEGRATION_POINTS = { foreignObject: true, desc: true, title: true };
+var PARSER_SAFE_MATHML_INTEGRATION_POINTS = { mi: true, mo: true, mn: true, ms: true, mtext: true, 'annotation-xml': true };
+// (e) the only element content a <select> keeps through a parse
+var PARSER_SAFE_SELECT_CONTENT = { option: true, optgroup: true, hr: true, script: true, template: true };
+// (f) elements whose content parses as text
+var PARSER_SAFE_TEXT_ONLY = { textarea: true, xmp: true, plaintext: true };
+// (g) void elements, which cannot hold child nodes in markup
+var PARSER_SAFE_VOID = { img: true, input: true, br: true, hr: true, wbr: true, area: true, col: true, source: true, track: true };
+// (h) table structure
+var PARSER_SAFE_TABLE_PARTS = { caption: true, colgroup: true, col: true, thead: true, tbody: true, tfoot: true, tr: true, td: true, th: true };
+var PARSER_SAFE_TABLE_CHILDREN = { caption: true, colgroup: true, thead: true, tbody: true, tfoot: true, script: true, template: true, style: true };
+var PARSER_SAFE_VALID_PARENTS = {
+  caption: { table: true },
+  colgroup: { table: true },
+  thead: { table: true },
+  tbody: { table: true },
+  tfoot: { table: true },
+  tr: { thead: true, tbody: true, tfoot: true },
+  td: { tr: true },
+  th: { tr: true },
+  col: { colgroup: true }
+};
+var PARSER_SAFE_PART_CHILDREN = {
+  thead: { tr: true, script: true, template: true },
+  tbody: { tr: true, script: true, template: true },
+  tfoot: { tr: true, script: true, template: true },
+  tr: { td: true, th: true, script: true, template: true },
+  colgroup: { col: true, template: true }
+};
+// (i) document shell elements
+var PARSER_SAFE_SHELL = { html: true, head: true, body: true, frameset: true };
 
 // Attributes that need URL absolutification
 var URL_ATTRS = ['src', 'href', 'action', 'poster', 'data'];
@@ -1041,6 +1124,7 @@ export function createCapture(config) {
       cloneToNid: cloneToNid
     });
     if (subtreeResult && subtreeResult.drop) return null;
+    neutralizeParserHostileNesting(container, cloneToNid, { rootContext: 'container' });
 
     var shadowPayload = {
       hostNid: String(hostNid),
@@ -1953,6 +2037,7 @@ export function createCapture(config) {
       cloneToNid: cloneToNid
     });
     if (subtreeResult && subtreeResult.drop) return null;
+    neutralizeParserHostileNesting(bodyClone, cloneToNid, { rootContext: 'container' });
 
     var nodeIds = buildNodeIdSidecar(bodyClone, cloneToNid, false);
     var frameShadowRoots = collectShadowRootPayloads(frameDoc.body, nodeIds);
@@ -2965,6 +3050,190 @@ export function createCapture(config) {
     return placeholder;
   }
 
+  // Parser-safe serialization (quick task 261202-jwf, D 3.2). A DOM built by
+  // scripts can hold nesting that HTML text cannot express (a button inside a
+  // button, a link inside a link, a div inside a paragraph, a row without a
+  // tbody). The viewer's parse would rewrite it, moving content and breaking
+  // the positional nodeIds pairing. This pass renames such elements in the
+  // DETACHED clone to <ps-node data-ps-tag="original-tag"> placeholders, which
+  // the renderer restores right after its parse. It collects every element to
+  // rename from the ORIGINAL clone structure first, then renames: each
+  // placeholder takes the element's attributes, children, position and
+  // cloneToNid entry, so element order and count are unchanged and the
+  // nodeIds sidecar stays aligned. Renaming too much is harmless.
+  //
+  // options.rootContext: 'container' (snapshot body, frame body, shadow
+  // container) never renames the root, and the root bounds every walk;
+  // 'fragment' (add op and subtree response) evaluates the root too, and a
+  // fragment-root table part is never stray, because the viewer's <template>
+  // parse accepts table parts at its root. Returns the root to serialize,
+  // which is the placeholder when a fragment root was renamed. It runs after
+  // each site's last sanitizeForWire, so masking always sees original tags.
+  function neutralizeParserHostileNesting(root, cloneToNid, options) {
+    if (!root || typeof root.querySelectorAll !== 'function') return root;
+    var opts = options || {};
+    var fragment = opts.rootContext === 'fragment';
+    var evaluated = fragment ? [root] : [];
+    var descendants = root.querySelectorAll('*');
+    for (var d = 0; d < descendants.length; d++) evaluated.push(descendants[d]);
+
+    function scopedParent(el) {
+      if (!el || el === root) return null;
+      var parent = el.parentElement;
+      if (!parent) return null;
+      if (parent === root) return fragment ? root : null;
+      return parent;
+    }
+    function isHtmlIn(el, names) {
+      return !!(el && el.namespaceURI === PARSER_SAFE_HTML_NAMESPACE && names && names[el.localName] === true);
+    }
+    function isHtmlTag(el, tag) {
+      return !!(el && el.namespaceURI === PARSER_SAFE_HTML_NAMESPACE && el.localName === tag);
+    }
+    function hasNonWhitespaceText(el) {
+      for (var n = el.firstChild; n; n = n.nextSibling) {
+        if (n.nodeType === Node.TEXT_NODE && /[^ \t\n\f\r]/.test(n.data)) return true;
+      }
+      return false;
+    }
+    function stopsListWalk(el) {
+      if (el.namespaceURI === PARSER_SAFE_HTML_NAMESPACE) {
+        return PARSER_SAFE_SPECIAL[el.localName] === true && PARSER_SAFE_LIST_WALK_EXEMPT[el.localName] !== true;
+      }
+      if (el.namespaceURI === PARSER_SAFE_SVG_NAMESPACE) return PARSER_SAFE_SVG_INTEGRATION_POINTS[el.localName] === true;
+      if (el.namespaceURI === PARSER_SAFE_MATHML_NAMESPACE) return PARSER_SAFE_MATHML_INTEGRATION_POINTS[el.localName] === true;
+      return false;
+    }
+
+    var marked = new Set();
+    var renames = [];
+    function mark(el) {
+      if (marked.has(el)) return;
+      marked.add(el);
+      renames.push(el);
+    }
+    function markTablePartsUnder(node) {
+      for (var c = node.firstElementChild; c; c = c.nextElementSibling) {
+        if (isHtmlTag(c, 'table')) continue; // a nested table is judged on its own
+        if (isHtmlIn(c, PARSER_SAFE_TABLE_PARTS)) mark(c);
+        markTablePartsUnder(c);
+      }
+    }
+    function markTable(start) {
+      mark(start);
+      markTablePartsUnder(start);
+    }
+
+    // 1. A page-owned <ps-node> must never be upgraded by the viewer.
+    for (var s = 0; s < evaluated.length; s++) {
+      if (evaluated[s].localName === PARSER_SAFE_TAG) evaluated[s].removeAttribute(PARSER_SAFE_TAG_ATTR);
+    }
+
+    // 2. Collect from the original structure (rules a-i).
+    for (var e = 0; e < evaluated.length; e++) {
+      var el = evaluated[e];
+      if (el.namespaceURI !== PARSER_SAFE_HTML_NAMESPACE) continue;
+      var tag = el.localName;
+      var p = null;
+      if (PARSER_SAFE_SAME_TAG[tag] === true) {
+        for (p = scopedParent(el); p; p = scopedParent(p)) {
+          if (isHtmlTag(p, tag)) { mark(el); break; }
+        }
+      }
+      if (PARSER_SAFE_BLOCK_CLOSERS[tag] === true) {
+        for (p = scopedParent(el); p; p = scopedParent(p)) {
+          if (isHtmlTag(p, 'p')) mark(p);
+        }
+      }
+      if (PARSER_SAFE_HEADINGS[tag] === true && isHtmlIn(scopedParent(el), PARSER_SAFE_HEADINGS)) mark(el);
+      if (tag === 'li' || tag === 'dd' || tag === 'dt') {
+        var listMatch = tag === 'li' ? PARSER_SAFE_LI : PARSER_SAFE_DD_DT;
+        for (p = scopedParent(el); p; p = scopedParent(p)) {
+          if (isHtmlIn(p, listMatch)) { mark(el); break; }
+          if (stopsListWalk(p)) break;
+        }
+      }
+      if ((tag === 'option' || tag === 'optgroup') && isHtmlTag(scopedParent(el), 'option')) mark(el);
+      if (tag === 'optgroup' && isHtmlTag(scopedParent(el), 'optgroup')) mark(el);
+      if (tag === 'select') {
+        var selectDescendants = el.querySelectorAll('*');
+        for (var sd = 0; sd < selectDescendants.length; sd++) {
+          if (!isHtmlIn(selectDescendants[sd], PARSER_SAFE_SELECT_CONTENT)) { mark(el); break; }
+        }
+      }
+      if (PARSER_SAFE_TEXT_ONLY[tag] === true && el.firstElementChild) mark(el);
+      if (PARSER_SAFE_VOID[tag] === true && el.firstChild) mark(el);
+      if (PARSER_SAFE_SHELL[tag] === true && el !== root) mark(el);
+
+      // 3. Tables (rule h). A table the parser would restructure is renamed
+      // with all its table parts, stopping at nested tables.
+      if (tag === 'table') {
+        var badTable = hasNonWhitespaceText(el);
+        for (var tc = el.firstElementChild; tc && !badTable; tc = tc.nextElementSibling) {
+          if (isHtmlIn(tc, PARSER_SAFE_TABLE_CHILDREN)) continue;
+          if (isHtmlTag(tc, 'input') && String(tc.getAttribute('type') || '').toLowerCase() === 'hidden') continue;
+          badTable = true;
+        }
+        if (badTable) markTable(el);
+      }
+      if (PARSER_SAFE_TABLE_PARTS[tag] === true) {
+        var partParent = scopedParent(el);
+        if (!(fragment && el === root) && !isHtmlIn(partParent, PARSER_SAFE_VALID_PARENTS[tag])) {
+          markTable(el); // a stray table part
+        }
+        var allowedChildren = PARSER_SAFE_PART_CHILDREN[tag];
+        if (allowedChildren) {
+          var badPart = hasNonWhitespaceText(el);
+          for (var pc = el.firstElementChild; pc && !badPart; pc = pc.nextElementSibling) {
+            if (!isHtmlIn(pc, allowedChildren)) badPart = true;
+          }
+          if (badPart) {
+            // The nearest enclosing table, or the topmost part of the chain.
+            var top = el;
+            for (p = partParent; p; p = scopedParent(p)) {
+              if (isHtmlTag(p, 'table')) { top = p; break; }
+              if (isHtmlIn(p, PARSER_SAFE_TABLE_PARTS)) top = p;
+              else break;
+            }
+            markTable(top);
+          }
+        }
+      }
+    }
+
+    // 4. Rename. Order and count of elements are unchanged.
+    var result = root;
+    for (var r = 0; r < renames.length; r++) {
+      var original = renames[r];
+      var placeholder = (original.ownerDocument || document).createElement(PARSER_SAFE_TAG);
+      // The tag goes first, and a page-owned data-ps-tag on the original is
+      // not copied, so it can never override the real tag.
+      placeholder.setAttribute(PARSER_SAFE_TAG_ATTR, String(original.localName).toLowerCase());
+      var attrs = original.attributes;
+      for (var at = 0; at < attrs.length; at++) {
+        if (String(attrs[at].name).toLowerCase() === PARSER_SAFE_TAG_ATTR) continue;
+        try {
+          placeholder.setAttribute(attrs[at].name, attrs[at].value);
+        } catch (err) {
+          try {
+            placeholder.setAttributeNode(attrs[at].cloneNode(true));
+          } catch (err2) { /* an attribute no element can carry is dropped */ }
+        }
+      }
+      while (original.firstChild) placeholder.appendChild(original.firstChild);
+      if (original.parentNode) {
+        original.parentNode.replaceChild(placeholder, original);
+      } else {
+        result = placeholder;
+      }
+      if (cloneToNid && cloneToNid.has(original)) {
+        cloneToNid.set(placeholder, cloneToNid.get(original));
+        cloneToNid.delete(original);
+      }
+    }
+    return result;
+  }
+
   function utf8ByteLength(text) {
     var str = String(text || '');
     var bytes = 0;
@@ -3458,6 +3727,10 @@ export function createCapture(config) {
   //   5. E2 text-childlist branch        -- 'text' dispatch (same seam)
   //   6. input/change value branch       -- 'input' dispatch (CAPT-05
   //      masking seam for event-driven form state)
+  // Markup paths (1, 2 and the shadow-root, frame and subtree-response
+  // clones) also run neutralizeParserHostileNesting AFTER their last
+  // sanitizeForWire call: a structural rename (quick task 261202-jwf), never a
+  // scrub, so masking and the URL and handler strips always see original tags.
   // Head inline <style> text additionally routes through the 'css' dispatch
   // at the serializeDOM collection site (a value scrub, not a markup walk).
   // Side channels that BYPASS the markup scrub AND the masking helpers BY
@@ -4192,6 +4465,10 @@ export function createCapture(config) {
       );
     }
 
+    // Parser-safe serialization (quick task 261202-jwf): after the last
+    // sanitizeForWire and the placeholder swaps, before html and nodeIds.
+    neutralizeParserHostileNesting(clone, cloneToNid, { rootContext: 'container' });
+
     // Collect stylesheet URLs from document.head
     var stylesheets = collectStylesheetsFrom(document);
 
@@ -4531,6 +4808,8 @@ export function createCapture(config) {
       cloneToNid: cloneToNid
     });
     if (subtreeResult && subtreeResult.drop) return null;
+    // Also serves subtree-fetch responses (serializeRequestedSubtree).
+    wireClone = neutralizeParserHostileNesting(wireClone, cloneToNid, { rootContext: 'fragment' });
     var nodeIds = buildNodeIdSidecar(wireClone, cloneToNid, true);
     var shadowRoots = collectShadowRootPayloads(el, nodeIds);
     var frames = collectFramePayloads(el, cloneToNid);

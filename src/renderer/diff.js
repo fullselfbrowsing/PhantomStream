@@ -38,6 +38,10 @@
 
 import { DIFF_OP } from '../protocol/messages.js';
 import { sanitizeFragment, sanitizeAttrValue, parseSrcsetCandidates } from './sanitize.js';
+import { restoreParserSafePlaceholders } from './parser-safe.js';
+
+var SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
+var MATHML_NAMESPACE = 'http://www.w3.org/1998/Math/MathML';
 
 /**
  * True when any candidate in a srcset value is blocked by the injected fetch
@@ -64,6 +68,29 @@ function srcsetHasBlockedCandidate(srcset, gateAssetUrl) {
   }
 }
 
+/**
+ * Foreign-content parse context for an ADD op (quick task 261202-jwf). A
+ * child of an SVG or MathML element must be parsed inside an <svg> or <math>
+ * wrapper, or the HTML <template> parse creates HTML elements (an HTML
+ * <clippath> instead of SVG <clipPath>). The HTML integration points
+ * (foreignObject, desc, title; mi, mo, mn, ms, mtext, annotation-xml) hold
+ * HTML content, so they need no wrapper.
+ * @param {Element} parent The resolved ADD parent.
+ * @returns {'svg'|'math'|''}
+ */
+function foreignParseContextTag(parent) {
+  if (!parent || !parent.namespaceURI) return '';
+  var name = parent.localName;
+  if (parent.namespaceURI === SVG_NAMESPACE) {
+    return (name === 'foreignObject' || name === 'desc' || name === 'title') ? '' : 'svg';
+  }
+  if (parent.namespaceURI === MATHML_NAMESPACE) {
+    return (name === 'mi' || name === 'mo' || name === 'mn' || name === 'ms'
+      || name === 'mtext' || name === 'annotation-xml') ? '' : 'math';
+  }
+  return '';
+}
+
 function installShadowRootDirect(doc, host, payload, sanitizeCounters, logger, indexSubtree, removeSubtree) {
   var p = payload || {};
   if (!doc || !host) return false;
@@ -82,6 +109,7 @@ function installShadowRootDirect(doc, host, payload, sanitizeCounters, logger, i
 
   var tpl = doc.createElement('template');
   tpl.innerHTML = p.html || '';
+  restoreParserSafePlaceholders(tpl.content);
   sanitizeFragment(tpl.content, sanitizeCounters, logger);
   shadowRoot.appendChild(doc.importNode(tpl.content, true));
   indexSubtree(shadowRoot, p.nodeIds || []);
@@ -174,6 +202,26 @@ export function applyMutations(doc, mutations, counters, hooks) {
     ? function (url, kind) { return identity.gateAssetUrl(url, kind); }
     : null;
 
+  // ADD-op parse: the renderer's single add-op innerHTML sink. TEMPLATE-context
+  // parse (03-RESEARCH Pattern 2, jsdom-29-verified): template content accepts
+  // any HTML, so context-dependent elements (<tr>, <td>, <col>, <option>, ...)
+  // do not drop. wrapTag is '' or a STATIC 'svg' / 'math' wrapper from
+  // foreignParseContextTag, so add ops under SVG or MathML parents keep their
+  // namespace (quick task 261202-jwf). Parser-safe placeholders are restored
+  // right after the parse; then the RENDER-SIDE CHOKEPOINT (SEC-02) scrubs the
+  // PARSED fragment -- DOM-fragment based, never string-scrub-then-reparse
+  // (mXSS) -- and the PRE-WRITE FETCH GATE (MSEC-01) gates the inert content
+  // before importNode. Returns the first parsed element, or null.
+  function parseAddOpNode(html, wrapTag) {
+    var tpl = doc.createElement('template');
+    tpl.innerHTML = wrapTag ? '<' + wrapTag + '>' + html + '</' + wrapTag + '>' : html;
+    restoreParserSafePlaceholders(tpl.content);
+    sanitizeFragment(tpl.content, sanitizeCounters, logger);
+    gateFragmentAssets(tpl.content);
+    var parsedRoot = wrapTag ? tpl.content.firstElementChild : tpl.content;
+    return parsedRoot ? parsedRoot.firstElementChild : null;
+  }
+
   // Shared miss path: count, warn, and escalate at the parity threshold.
   function recordStaleMiss(op, nid) {
     tallies.staleMisses += 1;
@@ -237,25 +285,16 @@ export function applyMutations(doc, mutations, counters, hooks) {
               recordStaleMiss(DIFF_OP.ADD, m.parentNid);
               break;
             }
-            // TEMPLATE-context parse (03-RESEARCH Pattern 2, jsdom-29-
-            // verified): template content accepts any HTML, so context-
-            // dependent elements (<tr>, <td>, <col>, <option>, ...) no
-            // longer drop. This is one of the renderer's two sanctioned
+            // parseAddOpNode holds one of the renderer's two sanctioned
             // innerHTML sinks for wire content; the other is the Phase 8
-            // shadow-root replacement parser above. Both are followed by
-            // sanitizeFragment and pinned by the purity scan.
-            var tpl = doc.createElement('template');
-            tpl.innerHTML = m.html;
-            // RENDER-SIDE CHOKEPOINT (SEC-02): scrub the PARSED fragment
-            // before it gets anywhere near the mirror document -- DOM-
-            // fragment based, never string-scrub-then-reparse (mXSS).
-            sanitizeFragment(tpl.content, sanitizeCounters, logger);
-            // PRE-WRITE FETCH GATE (MSEC-01): the parsed template content is
-            // inert (fires no fetch), so gating it here -- before importNode --
-            // is pre-write. Applies the currentSrc pin and replaces blocked
-            // origins with the dimensioned placeholder.
-            gateFragmentAssets(tpl.content);
-            var newNode = tpl.content.firstElementChild;
+            // shadow-root replacement parser above. Both are followed by the
+            // parser-safe restore and sanitizeFragment, and pinned by the
+            // purity scan. Under an SVG or MathML parent the op parses inside
+            // a static wrapper; when that yields no element (an HTML breakout
+            // tag such as <div>), it parses again without the wrapper.
+            var wrapTag = foreignParseContextTag(parent);
+            var newNode = parseAddOpNode(m.html, wrapTag);
+            if (!newNode && wrapTag) newNode = parseAddOpNode(m.html, '');
             if (!newNode) {
               // Still possible: empty/whitespace-only m.html, or html whose
               // only element was a dropped hostile subtree. Never silent

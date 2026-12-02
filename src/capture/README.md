@@ -197,6 +197,51 @@ add-op serialization policy: sanitized HTML, masking, URL absolutification,
 curated styles, `nodeIds`, `shadowRoots[]`, and `frames[]`. Miss responses are
 content-free and clear the request path without exposing page data.
 
+### Parser-safe serialization
+
+A DOM built by scripts can hold nesting that HTML text cannot express. Parsing
+the serialized markup again rewrites it: a `<button>` inside a `<button>` closes
+the outer one, an `<a>` inside an `<a>` is split, a `<div>` closes an open
+`<p>`, and a bare `<tr>` gets an implied `<tbody>`. On x.com this moved the
+sidebar column out of `<main>`, and every change of element count misaligned the
+positional `nodeIds` pairing, so later ops hit the wrong nodes.
+
+Capture therefore renames such elements in each detached wire clone to
+`<ps-node data-ps-tag="original-tag">` placeholders (`PARSER_SAFE_TAG` and
+`PARSER_SAFE_TAG_ATTR` in `src/protocol/messages.js`). A placeholder takes the
+element's attributes, children, position and node id, so element order and
+count stay the same and the sidecar stays aligned. The viewer restores the
+original tags right after its parse. The rule families, applied to
+HTML-namespace elements only (renaming too much is harmless):
+
+- `button`, `a`, `form` or `nobr` inside an ancestor with the same tag;
+- every `p` that contains a block element which would close it;
+- a heading directly inside a heading;
+- an `li` (or `dd`/`dt`) that reaches another `li` (or `dd`/`dt`) before a
+  special element other than `address`, `div` or `p`;
+- `option`/`optgroup` inside an `option`, `optgroup` inside an `optgroup`, and
+  a `select` holding anything other than `option`, `optgroup`, `hr`, `script`
+  or `template`;
+- `textarea`, `xmp` or `plaintext` with element children, and a void element
+  (`img`, `input`, `br`, `hr`, `wbr`, `area`, `col`, `source`, `track`) with
+  child nodes;
+- a table the parser would restructure (renamed with all its table parts,
+  stopping at nested tables), and stray table parts whose parent cannot hold
+  them; the root of an add op or subtree response is exempt from the stray rule,
+  because the viewer's `<template>` parse accepts table parts there;
+- `html`, `head`, `body` or `frameset` inside the clone.
+
+`neutralizeParserHostileNesting` runs at all five serialization sites: the
+`serializeDOM` body clone, shadow-root payloads, same-origin frame bodies,
+add-op clones, and subtree responses (which reuse the add-op path). It runs
+after each site's last `sanitizeForWire` call, so masking and the URL and
+handler strips always see the original tags; it is a structural rename, never a
+scrub. Capture also removes `data-ps-tag` from page-owned `<ps-node>` elements,
+so a page cannot ask the viewer to create a tag. Viewers older than 0.3.0 show
+the placeholders as generic elements: structure and node pairing stay intact,
+only the original tag is lost. The inject bundle mirrors the pass, pinned by
+`tests/inject-value-parity.test.js`.
+
 ## Phase 9 CSSOM style mode
 
 `styleMode: 'computed' | 'cssom'` controls how visual style fidelity is
