@@ -1176,11 +1176,25 @@ export function createViewer(options) {
     }
   }
 
+  // First DIRECT child of rootNode that is an installed style source with a
+  // numeric data-ps-style-order greater than order, or null (append). Children
+  // without a parsable order, such as string-level snapshot tags before the
+  // load-time re-install, are skipped.
+  function nextStyleSourceByOrder(rootNode, order) {
+    for (var child = rootNode.firstElementChild; child; child = child.nextElementSibling) {
+      if (!child.hasAttribute('data-ps-style-source-id')) continue;
+      var raw = child.getAttribute('data-ps-style-order');
+      if (raw === null || raw === '') continue;
+      var childOrder = Number(raw);
+      if (isFinite(childOrder) && childOrder > order) return child;
+    }
+    return null;
+  }
+
   function installOneStyleSource(targetDoc, rootNode, source) {
     var s = source || {};
     if (!targetDoc || !rootNode || !s.sourceId) return false;
     var existing = findStyleSourceElement(rootNode, s.sourceId);
-    if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
     var el = null;
     if (s.href && !hasDangerousStylesheetUrl(s.href)) {
       el = targetDoc.createElement('link');
@@ -1190,10 +1204,20 @@ export function createViewer(options) {
       el = targetDoc.createElement('style');
       setScopedStyleText(el, s.cssText || '');
     }
+    var order = typeof s.order === 'number' ? s.order : 0;
     el.setAttribute('data-ps-style-source-id', String(s.sourceId));
+    el.setAttribute('data-ps-style-order', String(order));
     if (s.media) el.setAttribute('media', String(s.media));
     if (s.disabled) el.setAttribute('data-ps-style-disabled', 'true');
-    rootNode.appendChild(el);
+    // Cascade order (quick task 261202-jwf, D 1.5). Capture sends only the
+    // sources that changed, so a replaced source keeps its position and a new
+    // source goes before the first source in this root with a greater order.
+    if (existing && existing.parentNode) {
+      existing.parentNode.insertBefore(el, existing);
+      existing.parentNode.removeChild(existing);
+    } else {
+      rootNode.insertBefore(el, nextStyleSourceByOrder(rootNode, order));
+    }
     // A disabled source must not apply in the mirror -- the diagnostic
     // attribute above is not enough. Disable the sheet itself, set after
     // insertion so the StyleSheet object exists to be disabled.
@@ -1272,8 +1296,7 @@ export function createViewer(options) {
       });
       return false;
     }
-    var existing = findStyleSourceElement(resolved.root, sourceId);
-    if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+    // installOneStyleSource replaces an existing node in place (cascade order).
     return installOneStyleSource(resolved.doc, resolved.root, source || {});
   }
 

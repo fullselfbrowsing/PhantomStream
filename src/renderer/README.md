@@ -234,6 +234,12 @@ selector fallback. The op contract is
 `action: 'upsert' | 'replace' | 'remove'`; upsert/replace carry a sanitized
 `source`, while remove only needs the `sourceId` and `scope`.
 
+Installed nodes also carry `data-ps-style-order` (the source's `order`).
+Capture sends only the sources that changed, so the renderer keeps cascade
+order itself: a replace swaps the node in place, and a new source is inserted
+before the first source in the same root with a greater order (or appended
+when there is none).
+
 CSS text always routes through `scrubCssText` before insertion, matching the
 snapshot CSP and sandbox contract. If the scope cannot be resolved, or the
 viewer receives a style-source op before the matching document/shadow/frame is

@@ -59,6 +59,13 @@ import { STREAM, CONTROL, DIFF_OP, BODY_NID, createStreamSessionId } from '../pr
 // Both are imported, never redefined, so capture and relay stay in sync.
 void RELAY_PER_MESSAGE_LIMIT_BYTES;
 
+// Cadence of the CSSOM full style re-collect safety net, in ms (quick task
+// 261202-jwf, D 1.2). The per-flush reconcile skips a scope whose cheap
+// signature is unchanged; at most once per this interval it re-collects every
+// known scope anyway, which catches a rule edit that keeps cssRules.length.
+// Fingerprints still dedupe the result, so an unchanged sheet sends nothing.
+var STYLE_FULL_RECONCILE_MS = 2000; // 2 s
+
 // Attributes that need URL absolutification
 var URL_ATTRS = ['src', 'href', 'action', 'poster', 'data'];
 
@@ -738,6 +745,16 @@ export function createCapture(config) {
   var styleSourceRegistry = new Map();
   var styleOwnerToSourceKey = typeof WeakMap === 'function' ? new WeakMap() : null;
   var styleScopeRoots = new Map();
+  // CSSOM dedupe state (quick task 261202-jwf, D 1.1 / D 1.2), per session:
+  // styleSourceFingerprints maps sourceId -> fingerprint of the source the
+  // viewer holds, seeded from every emitted snapshot; styleScopeSignatures maps
+  // styleScopeKey -> cheap scope signature; styleSheetIdentities gives each
+  // CSSStyleSheet a stable counter for those signatures.
+  var styleSourceFingerprints = new Map();
+  var styleScopeSignatures = new Map();
+  var styleSheetIdentities = typeof WeakMap === 'function' ? new WeakMap() : null;
+  var nextStyleSheetIdentity = 1;
+  var lastFullStyleReconcileAt = 0;
   var nativeCssStyleSheetMethods = null;
   var flushingMutations = false;
 
@@ -778,6 +795,10 @@ export function createCapture(config) {
     styleSourceRegistry.clear();
     styleScopeRoots.clear();
     styleOwnerToSourceKey = typeof WeakMap === 'function' ? new WeakMap() : null;
+    styleSourceFingerprints.clear();
+    styleScopeSignatures.clear();
+    styleSheetIdentities = typeof WeakMap === 'function' ? new WeakMap() : null;
+    lastFullStyleReconcileAt = 0;
   }
 
   function getCurrentStreamMetadata() {
@@ -1222,6 +1243,36 @@ export function createCapture(config) {
     };
   }
 
+  // 32-bit FNV-1a over UTF-16 code units (quick task 261202-jwf, D 1.1). Not a
+  // security hash: it only tells whether the viewer already holds a source.
+  function fnv1a32(text) {
+    var str = String(text || '');
+    var hash = 0x811c9dc5; // FNV-1a 32-bit offset basis
+    for (var i = 0; i < str.length; i++) {
+      hash ^= str.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193); // FNV-1a 32-bit prime
+    }
+    return (hash >>> 0).toString(16);
+  }
+
+  // Fingerprint of a style source as the viewer holds it: ownerKind, order,
+  // href, media, disabled, plus the length and FNV-1a hash of its cssText.
+  // Callers pass the source as collected (the same once-sanitized text a
+  // snapshot carries), so an unchanged source never pays a second CSS scrub.
+  function styleSourceFingerprint(source) {
+    var s = source || {};
+    var cssText = String(s.cssText || '');
+    return [
+      s.ownerKind || '',
+      s.order,
+      s.href || '',
+      s.media || '',
+      s.disabled ? 1 : 0,
+      cssText.length,
+      fnv1a32(cssText)
+    ].join('|');
+  }
+
   function safeStylesheetHref(href, doc) {
     if (!href) return '';
     var resolved = absolutifyUrl(String(href), doc);
@@ -1307,6 +1358,50 @@ export function createCapture(config) {
       entries.push({ sheet: adoptedSheet, ownerNode: null, adopted: true });
     }
     return entries;
+  }
+
+  function styleSheetIdentity(sheet) {
+    if (!sheet || !styleSheetIdentities) return 0;
+    var identity = styleSheetIdentities.get(sheet);
+    if (!identity) {
+      identity = nextStyleSheetIdentity++;
+      styleSheetIdentities.set(sheet, identity);
+    }
+    return identity;
+  }
+
+  // Cheap per-scope signature (quick task 261202-jwf, D 1.2): per stylesheet
+  // entry, its sheet identity, cssRules.length (-1 when unreadable), disabled,
+  // media and RAW href. It never serializes rules, so the per-flush reconcile
+  // costs no CSS text. It reads the raw href attribute instead of calling
+  // styleOwnerHref, which counts blocked URL schemes as a side effect.
+  function styleScopeSignature(doc, root) {
+    var entries = styleSheetEntriesForScope(doc, root);
+    var parts = [];
+    for (var i = 0; i < entries.length; i++) {
+      var entry = entries[i] || {};
+      var sheet = entry.sheet || null;
+      var ownerNode = entry.ownerNode || null;
+      var ruleCount = -1;
+      try {
+        ruleCount = sheet && sheet.cssRules ? sheet.cssRules.length : -1;
+      } catch (err) {
+        ruleCount = -1; // cross-origin sheets throw on cssRules
+      }
+      var rawHref = '';
+      if (ownerNode && typeof ownerNode.getAttribute === 'function') {
+        rawHref = ownerNode.getAttribute('href') || '';
+      }
+      if (!rawHref && sheet && sheet.href) rawHref = String(sheet.href);
+      parts.push([
+        styleSheetIdentity(sheet),
+        ruleCount,
+        styleOwnerDisabled(ownerNode, sheet) ? 1 : 0,
+        styleOwnerMedia(ownerNode, sheet),
+        rawHref
+      ].join(','));
+    }
+    return parts.join(';');
   }
 
   function sourceFromStyleSheetEntry(entry, scope, order, doc, root) {
@@ -1433,12 +1528,21 @@ export function createCapture(config) {
     if (!sourceId) return;
     var safeSource = null;
     if (action !== 'remove') {
+      // Quick task 261202-jwf (D 1.1): skip a source the viewer already
+      // holds. The fingerprint is taken before the re-sanitize below.
+      var fingerprint = styleSourceFingerprint(source);
+      if (styleSourceFingerprints.get(sourceId) === fingerprint) return;
       safeSource = Object.assign({}, source, {
         sourceId: sourceId,
         scope: cloneStyleScope(scope || source.scope),
         cssText: sanitizeCssTextForSource(source.cssText || '')
       });
       safeSource.approxBytes = wireByteLength(safeSource.cssText || '');
+      styleSourceFingerprints.set(sourceId, fingerprint);
+    } else {
+      // A remove is only meaningful for a source the viewer holds.
+      if (!styleSourceFingerprints.has(sourceId)) return;
+      styleSourceFingerprints.delete(sourceId);
     }
     pendingStyleSourceChanges.set(sourceId, {
       op: DIFF_OP.STYLE_SOURCE,
@@ -1496,6 +1600,43 @@ export function createCapture(config) {
         scope: entry ? entry.scope : cloneStyleScope(scope)
       }, entry ? entry.scope : scope, reason || 'cssom-style-source-stale');
     });
+    styleScopeSignatures.set(scopeKey, styleScopeSignature(docForScope, rootForScope));
+  }
+
+  // Quick task 261202-jwf (D 1.4): find the known style scope an owner lives
+  // in. An element (or a sheet's ownerNode) resolves through getRootNode(); a
+  // constructable sheet matches the first scope whose adoptedStyleSheets holds
+  // it. Returns a styleScopeRoots value, or null when no known scope matches.
+  function resolveStyleScopeForOwner(owner) {
+    if (!owner) return null;
+    var match = null;
+    var node = owner.nodeType ? owner : owner.ownerNode;
+    if (node) {
+      var rootNode = null;
+      try {
+        rootNode = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
+      } catch (err) {
+        rootNode = null;
+      }
+      if (!rootNode) return null;
+      styleScopeRoots.forEach(function(info) {
+        if (!match && info && info.root === rootNode) match = info;
+      });
+      if (!match) {
+        styleScopeRoots.forEach(function(info) {
+          if (!match && info && info.doc === rootNode) match = info;
+        });
+      }
+      return match;
+    }
+    styleScopeRoots.forEach(function(info) {
+      if (match || !info || !info.root) return;
+      try {
+        var adopted = info.root.adoptedStyleSheets;
+        if (adopted && Array.prototype.indexOf.call(adopted, owner) !== -1) match = info;
+      } catch (err) { /* adoptedStyleSheets unreadable in this scope */ }
+    });
+    return match;
   }
 
   function markStyleOwnerDirty(owner, reason) {
@@ -1503,6 +1644,14 @@ export function createCapture(config) {
     var key = owner && styleOwnerToSourceKey ? styleOwnerToSourceKey.get(owner) : '';
     var entry = key ? styleSourceRegistry.get(key) : null;
     if (!entry) {
+      // An owner added after the snapshot is not registered yet: reconcile
+      // the scope it lives in, and fall back to a fresh snapshot only when no
+      // known scope matches (quick task 261202-jwf, D 1.4).
+      var info = resolveStyleScopeForOwner(owner);
+      if (info) {
+        queueStyleScopeReplacement(info.scope, info.root, reason || 'cssom-style-source-stale');
+        return;
+      }
       sendCssomFreshSnapshot('cssom-style-source-stale');
       return;
     }
@@ -1553,10 +1702,19 @@ export function createCapture(config) {
     nativeCssStyleSheetMethods = null;
   }
 
-  function reconcileAdoptedStyleSheetsForScope(root, scope) {
+  // Periodic reconcile, run on every flush. It catches rule changes the
+  // patched prototype cannot see, such as a page insertRule from an extension's
+  // isolated world. It skips a scope whose cheap signature is unchanged unless
+  // forceFull is set (quick task 261202-jwf, D 1.2).
+  function reconcileAdoptedStyleSheetsForScope(root, scope, forceFull) {
     if (styleMode !== 'cssom') return;
     try {
       if (root && root.adoptedStyleSheets) {
+        if (!forceFull) {
+          var info = styleScopeRoots.get(styleScopeKey(scope)) || {};
+          var signature = styleScopeSignature(info.doc || root.ownerDocument || document, root);
+          if (styleScopeSignatures.get(styleScopeKey(scope)) === signature) return;
+        }
         queueStyleScopeReplacement(scope, root, 'adoptedStyleSheets');
       }
     } catch (err) {
@@ -1566,9 +1724,78 @@ export function createCapture(config) {
 
   function reconcileAllKnownStyleScopes() {
     if (styleMode !== 'cssom') return;
+    // Safety net: at most once every STYLE_FULL_RECONCILE_MS, re-collect every
+    // scope even when its signature is unchanged (a same-count rule edit).
+    var now = Date.now();
+    var forceFull = (now - lastFullStyleReconcileAt) >= STYLE_FULL_RECONCILE_MS;
+    if (forceFull) lastFullStyleReconcileAt = now;
     styleScopeRoots.forEach(function(info) {
       if (!info || !info.root || !info.scope) return;
-      reconcileAdoptedStyleSheetsForScope(info.root, info.scope);
+      reconcileAdoptedStyleSheetsForScope(info.root, info.scope, forceFull);
+    });
+  }
+
+  // Visit every style scope an emitted snapshot payload carries: the document
+  // scope, each shadowRoots[] entry and each frames[] entry, recursing into
+  // each frame's own shadowRoots and frames. Entries without arrays are skipped.
+  function forEachEmittedStyleScope(payload, visit) {
+    var p = payload || {};
+    function visitSidecars(container) {
+      var shadowRoots = Array.isArray(container.shadowRoots) ? container.shadowRoots : [];
+      for (var s = 0; s < shadowRoots.length; s++) {
+        var shadow = shadowRoots[s] || {};
+        if (Array.isArray(shadow.styleSources)) {
+          visit({ kind: 'shadow', hostNid: String(shadow.hostNid) }, shadow.styleSources, shadow.styleStrategy || null);
+        }
+      }
+      var frames = Array.isArray(container.frames) ? container.frames : [];
+      for (var f = 0; f < frames.length; f++) {
+        var frame = frames[f] || {};
+        if (Array.isArray(frame.styleSources)) {
+          visit({ kind: 'frame', frameNid: String(frame.frameNid) }, frame.styleSources, frame.styleStrategy || null);
+        }
+        visitSidecars(frame);
+      }
+    }
+    if (Array.isArray(p.styleSources)) {
+      visit({ kind: 'document' }, p.styleSources, p.styleStrategy || null);
+    }
+    visitSidecars(p);
+  }
+
+  // Seed the dedupe state from an EMITTED snapshot (quick task 261202-jwf,
+  // D 1.1): the viewer now holds exactly the style sources the payload carries
+  // after budget pruning, and the snapshot supersedes any queued change.
+  function seedStyleSourceFingerprints(payload) {
+    if (styleMode !== 'cssom') return;
+    styleSourceFingerprints.clear();
+    pendingStyleSourceChanges.clear();
+    forEachEmittedStyleScope(payload, function(scope, styleSources) {
+      for (var i = 0; i < styleSources.length; i++) {
+        var source = styleSources[i];
+        if (!source || !source.sourceId) continue;
+        styleSourceFingerprints.set(String(source.sourceId), styleSourceFingerprint(source));
+      }
+    });
+    styleScopeSignatures.clear();
+    styleScopeRoots.forEach(function(info, scopeKey) {
+      if (!info || !info.root) return;
+      styleScopeSignatures.set(scopeKey, styleScopeSignature(info.doc || document, info.root));
+    });
+    lastFullStyleReconcileAt = Date.now();
+  }
+
+  // Heal a pruned snapshot (quick task 261202-jwf, D 1.3): when an emitted
+  // scope carries fewer styleSources than it collected, reconcile that scope
+  // now, so the dropped sources go out as style-source diffs in the next
+  // flush. Scopes the snapshot dropped whole have no viewer host to heal.
+  function healPrunedStyleScopes(payload) {
+    if (styleMode !== 'cssom') return;
+    forEachEmittedStyleScope(payload, function(scope, styleSources, styleStrategy) {
+      if (!styleStrategy) return;
+      if (styleSources.length < styleStrategy.sourceCount) {
+        queueStyleScopeReplacement(scope, null, 'snapshot-style-pruned');
+      }
     });
   }
 
@@ -1577,7 +1804,10 @@ export function createCapture(config) {
     logger.warn('[DOM Stream] cssom resnapshot', {
       reason: reason || 'cssom-style-source-stale'
     });
-    safeSend(STREAM.SNAPSHOT, serializeDOM());
+    var snapshot = serializeDOM();
+    safeSend(STREAM.SNAPSHOT, snapshot);
+    seedStyleSourceFingerprints(snapshot);
+    healPrunedStyleScopes(snapshot);
   }
 
   function prepareFrameDocumentClone(frameDoc, bodyClone, cloneToNid) {
@@ -5284,6 +5514,8 @@ export function createCapture(config) {
     nextNodeId = 1;
     var snapshot = serializeDOM();
     safeSend(STREAM.SNAPSHOT, snapshot);
+    seedStyleSourceFingerprints(snapshot);
+    healPrunedStyleScopes(snapshot);
     startMutationStream();
     startValueCapture();
     startScrollTracker();

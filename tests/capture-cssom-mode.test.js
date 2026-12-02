@@ -182,3 +182,182 @@ test('CSSOM snapshot is pruned under the relay cap when a style source is oversi
     env.teardown();
   }
 });
+
+// --- Quick task 261202-jwf Fix 1: send only style sources that changed ---
+//
+// jsdom 29 has no document.adoptedStyleSheets, so the per-flush reconcile
+// (reconcileAdoptedStyleSheetsForScope) never runs under jsdom. Chromium
+// reports [] there, which is truthy, so every flush used to re-serialize and
+// resend every stylesheet. defineAdoptedStyleSheets reproduces the Chromium
+// shape; it must run BEFORE capture.start().
+
+const THREE_STYLE_PAGE = '<!doctype html><html><head>'
+  + '<style id="a">.a{color:rgb(1, 1, 1)}</style>'
+  + '<style id="b">.b{color:rgb(2, 2, 2)}</style>'
+  + '<style id="c">.c{color:rgb(3, 3, 3)}</style>'
+  + '</head><body><main id="main">start</main></body></html>';
+
+function defineAdoptedStyleSheets(env) {
+  Object.defineProperty(env.document, 'adoptedStyleSheets', { value: [], configurable: true, writable: true });
+}
+
+function styleSourceOps(t) {
+  return mutations(t).filter((op) => op.op === DIFF_OP.STYLE_SOURCE);
+}
+
+test('CSSOM mode sends no style-source ops while stylesheets are unchanged, then only the changed source', async () => {
+  const env = setupEnv(THREE_STYLE_PAGE);
+  try {
+    defineAdoptedStyleSheets(env);
+    const t = transport();
+    env.capture = createCapture({ transport: t, logger: logger(), styleMode: 'cssom' });
+    env.capture.start();
+    await settle(env.window);
+
+    const main = env.document.getElementById('main');
+    for (let i = 0; i < 5; i += 1) {
+      main.textContent = 'round ' + i;
+      await settle(env.window);
+    }
+    const textOps = mutations(t).filter((op) => op.op === DIFF_OP.TEXT);
+    assert.ok(textOps.length >= 5, 'every round flushed a text op (the reconcile ran each time)');
+    assert.equal(styleSourceOps(t).length, 0, 'unchanged stylesheets are never resent');
+
+    env.document.getElementById('b').textContent = '.b{color:rgb(9, 9, 9)}';
+    await settle(env.window);
+    const ops = styleSourceOps(t);
+    assert.equal(ops.length, 1, 'exactly one style-source op for the one changed source');
+    assert.equal(ops[0].action, 'replace');
+    assert.equal(ops[0].sourceId, 'document:1:style');
+    assert.ok(ops[0].source.cssText.includes('rgb(9, 9, 9)'));
+  } finally {
+    env.teardown();
+  }
+});
+
+test('CSSOM count signature catches rule edits that bypass the patched CSSStyleSheet prototype', async () => {
+  const env = setupEnv(THREE_STYLE_PAGE);
+  // Grab the native methods BEFORE start(): patchCssStyleSheetMethods replaces
+  // the prototype methods while streaming, and calling the natives directly
+  // simulates a page insertRule from a world the hooks cannot see.
+  const nativeInsertRule = env.window.CSSStyleSheet.prototype.insertRule;
+  const nativeDeleteRule = env.window.CSSStyleSheet.prototype.deleteRule;
+  const realNow = Date.now;
+  try {
+    defineAdoptedStyleSheets(env);
+    const t = transport();
+    env.capture = createCapture({ transport: t, logger: logger(), styleMode: 'cssom' });
+    env.capture.start();
+    await settle(env.window);
+
+    const main = env.document.getElementById('main');
+    const sheetA = env.document.getElementById('a').sheet;
+    nativeInsertRule.call(sheetA, '.added{color:red}', 0);
+    main.textContent = 'one';
+    await settle(env.window);
+    let ops = styleSourceOps(t);
+    assert.equal(ops.length, 1, 'the cssRules.length change is detected on the next flush');
+    assert.equal(ops[0].sourceId, 'document:0:style');
+    assert.ok(ops[0].source.cssText.includes('.added'));
+
+    nativeDeleteRule.call(sheetA, 0);
+    nativeInsertRule.call(sheetA, '.swapped{color:blue}', 0);
+    main.textContent = 'two';
+    await settle(env.window);
+    assert.equal(styleSourceOps(t).length, 1, 'a same-count edit waits for the full re-check');
+
+    Date.now = () => realNow.call(Date) + 2500;
+    main.textContent = 'three';
+    await settle(env.window);
+    ops = styleSourceOps(t);
+    assert.equal(ops.length, 2, 'the full re-check after STYLE_FULL_RECONCILE_MS sends the same-count edit');
+    assert.equal(ops[1].sourceId, 'document:0:style');
+    assert.ok(ops[1].source.cssText.includes('.swapped'));
+  } finally {
+    Date.now = realNow;
+    env.teardown();
+  }
+});
+
+test('CSSOM removal of a delivered style source emits exactly one remove op', async () => {
+  const env = setupEnv(THREE_STYLE_PAGE);
+  try {
+    defineAdoptedStyleSheets(env);
+    const t = transport();
+    env.capture = createCapture({ transport: t, logger: logger(), styleMode: 'cssom' });
+    env.capture.start();
+    await settle(env.window);
+
+    env.document.getElementById('c').remove();
+    await settle(env.window);
+    const ops = styleSourceOps(t);
+    assert.equal(ops.length, 1, 'one op for the removed source and none for the unchanged ones');
+    assert.equal(ops[0].action, 'remove');
+    assert.equal(ops[0].sourceId, 'document:2:style');
+  } finally {
+    env.teardown();
+  }
+});
+
+test('CSSOM sends style sources a budgeted snapshot dropped in the next flush', async () => {
+  // No adoptedStyleSheets stub: under jsdom the periodic reconcile is inert,
+  // so every style-source op here comes from healing the pruned snapshot.
+  let head = '';
+  for (let i = 0; i < 3; i += 1) {
+    head += '<style>:root{--p' + i + ':' + 'A'.repeat(400000) + '}</style>';
+  }
+  const env = setupEnv('<!doctype html><html><head>' + head + '</head><body><div class="x">hi</div></body></html>');
+  try {
+    const t = transport();
+    env.capture = createCapture({ transport: t, logger: logger(), styleMode: 'cssom' });
+    env.capture.start();
+    await settle(env.window);
+
+    const payload = snapshot(t);
+    assert.equal(payload.styleStrategy.sourceCount, 3);
+    assert.ok(payload.styleSources.length < 3, 'the default budget prunes at least one source');
+    const shipped = payload.styleSources.map((source) => source.sourceId);
+    const missing = ['document:0:style', 'document:1:style', 'document:2:style']
+      .filter((id) => !shipped.includes(id));
+
+    const ops = styleSourceOps(t);
+    assert.deepEqual(ops.map((op) => op.sourceId).sort(), missing.slice().sort(),
+      'exactly the pruned sources follow the snapshot');
+    for (const op of ops) {
+      assert.equal(op.action, 'replace');
+      assert.equal(shipped.includes(op.sourceId), false, 'a shipped source is never re-sent');
+      const index = op.sourceId.split(':')[1];
+      assert.ok(op.source.cssText.includes('--p' + index), 'the op carries the dropped source text');
+    }
+  } finally {
+    env.teardown();
+  }
+});
+
+test('CSSOM reconciles a style owner added after the snapshot without a fresh snapshot', async () => {
+  // No adoptedStyleSheets stub, so only the explicit style-text-mutated path
+  // can produce the op: the owner is unregistered and must resolve its scope.
+  const env = setupEnv(THREE_STYLE_PAGE);
+  try {
+    const t = transport();
+    env.capture = createCapture({ transport: t, logger: logger(), styleMode: 'cssom' });
+    env.capture.start();
+    await settle(env.window);
+
+    const late = env.document.createElement('style');
+    late.id = 'late';
+    env.document.head.appendChild(late);
+    late.textContent = '.late{color:red}';
+    await settle(env.window);
+
+    const snapshots = t.sent.filter((entry) => entry.type === STREAM.SNAPSHOT);
+    assert.equal(snapshots.length, 1, 'no fresh snapshot for a new stylesheet');
+    const ops = styleSourceOps(t);
+    assert.ok(
+      ops.some((op) => op.action !== 'remove' && op.source && op.source.cssText.includes('.late')),
+      'the new stylesheet streams as a style-source op'
+    );
+  } finally {
+    env.teardown();
+  }
+});

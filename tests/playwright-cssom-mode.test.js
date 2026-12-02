@@ -82,6 +82,68 @@ test('checked-in Playwright inject artifact emits CSSOM snapshot and style ops i
   }
 });
 
+// Quick task 261202-jwf Fix 1. Chromium reports document.adoptedStyleSheets as
+// [] (truthy), so before the fix every flush re-serialized and resent every
+// stylesheet: 3 styles x 10 DOM-mutating frames was 30 style-source ops.
+test('inject bundle sends no style-source ops for unchanged stylesheets and one for an insertRule (Chromium)', async () => {
+  const browser = await chromium.launch();
+  const page = await browser.newPage();
+  const messages = [];
+  try {
+    await page.exposeFunction('__phantomStreamBridge', (message) => {
+      messages.push(message);
+      return { ok: true };
+    });
+    await page.setContent(`<!doctype html>
+      <html>
+        <head>
+          <style id="a">.style-a{color:rgb(10, 10, 10)}</style>
+          <style id="b">.style-b{color:rgb(20, 20, 20)}</style>
+          <style id="c">.style-c{color:rgb(30, 30, 30)}</style>
+        </head>
+        <body><main id="main" class="style-a style-b style-c">start</main></body>
+      </html>`);
+    await page.addScriptTag({
+      content: getPlaywrightInjectSource({ captureOptions: { styleMode: 'cssom' } }),
+    });
+    const snapshotMessage = await waitForMessage(messages, (message) => message.type === STREAM.SNAPSHOT);
+    const sourceB = snapshotMessage.payload.styleSources.find((source) => source.cssText.includes('.style-b'));
+    assert.ok(sourceB, 'style b is a snapshot source');
+
+    const styleSourceOps = () => messages
+      .filter((message) => message.type === STREAM.MUTATIONS)
+      .flatMap((message) => message.payload.mutations || [])
+      .filter((op) => op.op === DIFF_OP.STYLE_SOURCE);
+
+    await page.evaluate(async () => {
+      const main = document.getElementById('main');
+      for (let i = 0; i < 10; i += 1) {
+        main.textContent = 'frame ' + i;
+        // Two frames per change, so each change flushes in its own rAF batch.
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }
+    });
+    await waitForMessage(messages, (message) => (
+      message.type === STREAM.MUTATIONS
+      && (message.payload.mutations || []).some((op) => op.op === DIFF_OP.TEXT && op.text === 'frame 9')
+    ));
+    assert.equal(styleSourceOps().length, 0, 'ten DOM-mutating frames resend no unchanged stylesheet');
+
+    await page.evaluate(() => {
+      document.getElementById('b').sheet.insertRule('.b2{color:rgb(1, 1, 1)}', 0);
+    });
+    await waitForMessage(messages, () => styleSourceOps().length > 0);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const ops = styleSourceOps();
+    assert.equal(ops.length, 1, 'one insertRule produces exactly one style-source op');
+    assert.equal(ops[0].sourceId, sourceB.sourceId);
+    assert.ok(ops[0].source.cssText.includes('.b2'));
+  } finally {
+    await page.close().catch(() => {});
+    await browser.close().catch(() => {});
+  }
+});
+
 async function waitForMessage(messages, predicate) {
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {

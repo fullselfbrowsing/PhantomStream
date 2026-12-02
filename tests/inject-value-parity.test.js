@@ -93,3 +93,64 @@ test('inject bundle mirrors the reserved body identity (BODY_NID)', () => {
     `inject bundle must inline the protocol value: ${inlineConstant}`
   );
 });
+
+// Remove /* ... */ block comments first, then // line comments (the regex
+// pair from tests/security-chokepoint-purity.test.js), so count tripwires see
+// only executable source: a comment that names a call can never break them.
+// The line-comment regex also cuts at a `//` inside a string literal, so keep
+// URL-like string constants (namespace URIs) on their own lines.
+function stripComments(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/.*$/gm, '');
+}
+
+const MODULE_CODE = stripComments(MODULE);
+const INJECT_CODE = stripComments(INJECT);
+
+// Quick task 261202-jwf Fix 1: CSSOM mode sends only the style sources that
+// changed. Fingerprints are seeded from every emitted snapshot, a cheap
+// per-scope signature gates the per-flush reconcile, a full re-collect runs
+// at most every STYLE_FULL_RECONCILE_MS, pruned snapshot sources heal in the
+// next flush, and an unregistered owner reconciles its own scope. A bundle
+// that lags the module would bring back the per-frame resend flood (86% of a
+// real recording) for Playwright, CDP and bookmarklet sessions only.
+const STYLE_DEDUPE_REQUIRED = [
+  'var STYLE_FULL_RECONCILE_MS = 2000;',
+  'function styleSourceFingerprint(source)',
+  'function forEachEmittedStyleScope(payload, visit)',
+  'function seedStyleSourceFingerprints(payload)',
+  'function healPrunedStyleScopes(payload)',
+  'function styleScopeSignature(doc, root)',
+  'function resolveStyleScopeForOwner(owner)',
+  'if (styleSourceFingerprints.get(sourceId) === fingerprint) return;',
+  'if (!styleSourceFingerprints.has(sourceId)) return;',
+];
+
+test('inject bundle mirrors CSSOM style-source dedupe (quick task 261202-jwf Fix 1)', () => {
+  for (const needle of STYLE_DEDUPE_REQUIRED) {
+    assert.ok(
+      MODULE.includes(needle),
+      `module src/capture/index.js must contain: ${needle}`
+    );
+    assert.ok(
+      INJECT.includes(needle),
+      `inject bundle src/adapters/playwright-inject.js must mirror: ${needle}`
+    );
+  }
+
+  // Definition + start() + sendCssomFreshSnapshot(): every emitted snapshot
+  // seeds the fingerprints and heals pruned scopes, and nothing else does.
+  for (const call of ['seedStyleSourceFingerprints(', 'healPrunedStyleScopes(']) {
+    assert.equal(
+      countOccurrences(MODULE_CODE, call),
+      3,
+      `module calls ${call} exactly at its definition, start() and sendCssomFreshSnapshot()`
+    );
+    assert.equal(
+      countOccurrences(INJECT_CODE, call),
+      3,
+      `inject bundle calls ${call} exactly at its definition, start() and sendCssomFreshSnapshot()`
+    );
+  }
+});

@@ -226,9 +226,25 @@ Stylesheet fallback reasons are explicit and wire-visible:
 
 Live stylesheet changes stream as `DIFF_OP.STYLE_SOURCE` ops with
 `action: 'upsert' | 'replace' | 'remove'`. The payload is scoped the same way
-as snapshots. `CSSStyleSheet.insertRule` / `deleteRule` / `replaceSync` are
+as snapshots. Only sources that changed are sent: capture keeps a per-session
+fingerprint of each source the viewer holds (owner kind, order, href, media,
+disabled, plus the length and a 32-bit FNV-1a hash of the sanitized CSS text),
+seeded from every emitted snapshot after budget pruning. A source whose
+fingerprint matches is skipped, and a `remove` goes out only for a source the
+viewer holds. `CSSStyleSheet.insertRule` / `deleteRule` / `replaceSync` are
 patched while streaming in CSSOM mode; if a hook cannot be installed, capture
 logs `cssom-hook-unavailable` and sends a fresh snapshot rather than guessing.
+The patched methods cannot see rules the page adds from another JavaScript
+world, such as page `insertRule` calls when capture runs in an extension's
+isolated world. Each flush therefore compares a cheap per-scope signature
+(sheet identity, `cssRules.length`, disabled, media and href for each
+stylesheet) and re-collects a scope only when the signature changed. A full
+re-collect runs at most every 2000 ms (`STYLE_FULL_RECONCILE_MS`) to catch
+edits that keep the rule count; the fingerprints dedupe it, so it sends nothing
+unless something changed. When a snapshot had to drop style sources to fit its
+budget, the dropped sources go out as style-source ops in the next flush. A
+style owner added after the snapshot reconciles the scope it lives in; capture
+sends a fresh snapshot only when no known scope matches.
 If a known style owner cannot be reconciled, the op carries
 `cssom-style-source-stale` so the renderer can request recovery. Renderer-side
 scope misses surface as `stale-style-scope`.

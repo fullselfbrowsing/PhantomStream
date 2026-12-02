@@ -258,3 +258,104 @@ test('viewer disables a disabled CSSOM source instead of only tagging it', () =>
     env.teardown();
   }
 });
+
+// --- Quick task 261202-jwf Fix 1: cascade order of streamed style sources ---
+// Capture now sends only the sources that changed, so a replace must keep the
+// node where it was and a new source must land by order, never at the end.
+
+function documentStyleSource(order, cssText) {
+  return {
+    sourceId: 'document:' + order + ':style',
+    scope: { kind: 'document' },
+    ownerKind: 'style',
+    order,
+    href: null,
+    media: '',
+    disabled: false,
+    cssText,
+    fallback: null,
+    approxBytes: cssText.length,
+  };
+}
+
+function headStyleSourceIds(doc) {
+  return Array.from(doc.head.querySelectorAll('[data-ps-style-source-id]'))
+    .map((el) => el.getAttribute('data-ps-style-source-id'));
+}
+
+test('viewer replaces a middle CSSOM source in place and stamps data-ps-style-order', () => {
+  const env = setupEnv();
+  try {
+    const wire = manualTransport();
+    env.viewer = createViewer({
+      container: env.document.getElementById('viewer'),
+      transport: wire.transport,
+      logger: logger(),
+    });
+    wire.emit(STREAM.SNAPSHOT, baseSnapshot({
+      styleSources: [
+        documentStyleSource(0, '.s0{color:rgb(0, 0, 0)}'),
+        documentStyleSource(1, '.s1{color:rgb(1, 1, 1)}'),
+        documentStyleSource(2, '.s2{color:rgb(2, 2, 2)}'),
+      ],
+    }));
+    const doc = glue(iframe(env));
+    assert.deepEqual(headStyleSourceIds(doc), ['document:0:style', 'document:1:style', 'document:2:style']);
+
+    wire.emit(STREAM.MUTATIONS, {
+      streamSessionId: 'stream-cssom',
+      snapshotId: 1,
+      mutations: [{
+        op: DIFF_OP.STYLE_SOURCE,
+        action: 'replace',
+        sourceId: 'document:1:style',
+        scope: { kind: 'document' },
+        source: documentStyleSource(1, '.s1{color:rgb(9, 9, 9)}'),
+      }],
+    });
+
+    assert.deepEqual(headStyleSourceIds(doc), ['document:0:style', 'document:1:style', 'document:2:style'],
+      'the replaced source keeps its cascade position');
+    const installed = Array.from(doc.head.querySelectorAll('[data-ps-style-source-id]'));
+    assert.ok(installed[1].textContent.includes('rgb(9, 9, 9)'), 'the middle element carries the new text');
+    assert.deepEqual(installed.map((el) => el.getAttribute('data-ps-style-order')), ['0', '1', '2']);
+  } finally {
+    env.teardown();
+  }
+});
+
+test('viewer inserts a new CSSOM source before the first source with a greater order', () => {
+  const env = setupEnv();
+  try {
+    const wire = manualTransport();
+    env.viewer = createViewer({
+      container: env.document.getElementById('viewer'),
+      transport: wire.transport,
+      logger: logger(),
+    });
+    wire.emit(STREAM.SNAPSHOT, baseSnapshot({
+      styleSources: [
+        documentStyleSource(0, '.s0{color:rgb(0, 0, 0)}'),
+        documentStyleSource(2, '.s2{color:rgb(2, 2, 2)}'),
+      ],
+    }));
+    const doc = glue(iframe(env));
+
+    wire.emit(STREAM.MUTATIONS, {
+      streamSessionId: 'stream-cssom',
+      snapshotId: 1,
+      mutations: [{
+        op: DIFF_OP.STYLE_SOURCE,
+        action: 'replace',
+        sourceId: 'document:1:style',
+        scope: { kind: 'document' },
+        source: documentStyleSource(1, '.s1{color:rgb(1, 1, 1)}'),
+      }],
+    });
+
+    assert.deepEqual(headStyleSourceIds(doc), ['document:0:style', 'document:1:style', 'document:2:style'],
+      'the new source lands between its neighbours by order');
+  } finally {
+    env.teardown();
+  }
+});
