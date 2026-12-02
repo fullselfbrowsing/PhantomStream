@@ -2,7 +2,7 @@
 
 All notable changes to `@full-self-browsing/phantom-stream` are documented here. The project follows semantic versioning.
 
-## 0.3.0 — 2026-11-28
+## 0.3.0 — 2026-12-02
 
 Record and playback. A capture stream can now be saved as a timestamped recording and played back later like a video, through the same sanitized, sandboxed viewer as a live stream. This release also fixes body-level elements that the capture silently dropped, and playback fidelity problems found by replaying a real recording: stylesheets resent on every frame, stylesheets lost to the relay budget, and page structure that HTML text cannot express. No breaking API changes.
 
